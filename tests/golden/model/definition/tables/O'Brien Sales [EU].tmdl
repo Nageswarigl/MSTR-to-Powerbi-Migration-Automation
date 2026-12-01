@@ -1,0 +1,47 @@
+table 'O''Brien Sales [EU]'
+
+	measure 'Total Amount' = SUM('O''Brien Sales [EU]'[Amount])
+
+	/// NEEDS REVIEW: this measure was flagged during migration; verify the DAX before use.
+	measure 'Margin %' = DIVIDE([Total Amount], COUNTROWS('O''Brien Sales [EU]'))
+		annotation MSTR2PBI_NeedsReview = true
+
+	measure 'Amount YTD' =
+			VAR d = MAX('O''Brien Sales [EU]'[Order Date])
+			RETURN
+			    TOTALYTD([Total Amount], 'O''Brien Sales [EU]'[Order Date])
+
+	column CustomerID
+		dataType: int64
+		summarizeBy: none
+		sourceColumn: customer_id
+
+	column Amount
+		dataType: double
+		summarizeBy: sum
+		sourceColumn: amount
+
+	column 'Order Date'
+		dataType: dateTime
+		summarizeBy: none
+		sourceColumn: order date
+
+	column 'Is Return'
+		dataType: boolean
+		summarizeBy: none
+		sourceColumn: is_return
+
+	column 'Note "x"'
+		dataType: string
+		summarizeBy: none
+		sourceColumn: "note ""x"""
+
+	partition 'O''Brien Sales [EU]' = m
+		mode: import
+		source =
+				let
+				    Source = MySQL.Database("db.example.com:3306", "sales_mart", [ReturnSingleDatabase=true]),
+				    Data = Source{[Schema="sales_mart",Item="O'Brien Sales [EU]"]}[Data],
+				    Selected = Table.SelectColumns(Data, {"customer_id", "amount", "order date", "is_return", "note ""x"""})
+				in
+				    Selected

@@ -1,0 +1,21 @@
+table 'Flat.Report'
+
+	column Region
+		dataType: string
+		summarizeBy: none
+		sourceColumn: region
+
+	column Units
+		dataType: int64
+		summarizeBy: sum
+		sourceColumn: units
+
+	partition 'Flat.Report' = m
+		mode: import
+		source =
+				let
+				    Source = MySQL.Database("db.example.com:3306", "sales_mart", [ReturnSingleDatabase=true]),
+				    Data = Source{[Schema="sales_mart",Item="Flat.Report"]}[Data],
+				    Selected = Table.SelectColumns(Data, {"region", "units"})
+				in
+				    Selected
