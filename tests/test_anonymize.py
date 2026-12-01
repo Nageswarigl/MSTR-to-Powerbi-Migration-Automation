@@ -161,6 +161,49 @@ def test_anonymize_formula_keeps_parameter_blocks(formula, kept_prefix):
     assert re.search(r"ASC=False>\(" + PSEUDO + r"\)$", out) or "ASC" not in formula
 
 
+@pytest.mark.parametrize(
+    "formula,names",
+    [
+        ("Revenue < 5 And Region = 'E' And Cost > 3", ["Revenue", "Region", "Cost"]),
+        ("A < 5 And B = 'x' And C > 3", ["A ", "B ", "C "]),
+        ("Revenue<Region=1>Cost", ["Revenue", "Region", "Cost"]),
+        ("Sum<UseLookupForAttributes=False >(Revenue) + "
+         "Case((Margin < 1 And Region = 'E' And Cost > 3),1,0)",
+         ["Revenue", "Margin", "Region", "Cost"]),
+    ],
+)
+def test_anonymize_comparison_is_not_a_parameter_block(formula, names):
+    out = anonymize({"f": formula}, seed="s1")["f"]
+    for n in names:
+        assert n not in out, (n, out)
+
+
+def test_anonymize_mixed_param_block_and_comparison_shape():
+    out = anonymize({"f": "Sum<UseLookupForAttributes=False >(Revenue) + "
+                          "Case((Margin < 1 And Region = 'E' And Cost > 3),1,0)"}, seed="s1")["f"]
+    assert re.fullmatch(
+        rf"Sum<UseLookupForAttributes=False >\({PSEUDO}\) \+ "
+        rf"Case\(\({PSEUDO} < 1 And {PSEUDO} = '{PSEUDO}' And {PSEUDO} > 3\),1,0\)", out), out
+
+
+@pytest.mark.parametrize(
+    "formula,expected",
+    [
+        ("Sum<UseLookupForAttributes=False >(Revenue)",
+         rf"Sum<UseLookupForAttributes=False >\({PSEUDO}\)"),
+        ("Count<Null=True , UseLookupForAttributes=False >([X])",
+         rf"Count<Null=True , UseLookupForAttributes=False >\(\[{PSEUDO}\]\)"),
+        ("Rank<BreakBy={Region}, ASC=False>(Revenue)",
+         rf"Rank<BreakBy=\{{{PSEUDO}\}}, ASC=False>\({PSEUDO}\)"),
+        ("Rank <BreakBy={Region, Year}>(Revenue)",
+         rf"Rank <BreakBy=\{{{PSEUDO}, {PSEUDO}\}}>\({PSEUDO}\)"),
+    ],
+)
+def test_anonymize_parameter_block_preserved_exactly(formula, expected):
+    out = anonymize({"f": formula}, seed="s1")["f"]
+    assert re.fullmatch(expected, out), out
+
+
 def test_anonymize_formula_operators_and_numbers_kept():
     out = anonymize({"f": "Case((Margin < 0.5),1,0) + (Revenue <> 0) + 1e5"}, seed="s1")["f"]
     assert re.fullmatch(rf"Case\(\({PSEUDO} < 0\.5\),1,0\) \+ \({PSEUDO} <> 0\) \+ 1e5", out), out

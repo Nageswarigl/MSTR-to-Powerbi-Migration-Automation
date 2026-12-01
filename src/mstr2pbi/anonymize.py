@@ -35,8 +35,14 @@ _FORMULA_TOKEN_RE = re.compile(
     r"|(?P<hex>(?<![0-9A-Za-z_])[0-9A-Fa-f]{32}(?![0-9A-Za-z_]))"
     r"|(?P<ident>(?<!\w)[^\W\d]\w*)"  # Unicode-aware; (?<!\w) skips the e5 in 1e5
 )
-# "<...>" right after a function name, containing at least one "name=" (no parens)
-_PARAM_BLOCK_RE = re.compile(r"(\s*)<([^<>()]*?\w+\s*=[^<>()]*)>")
+# Parameter block of a function call: "<" right after the function name, content is a
+# comma-separated list of Keyword=Value pairs starting right after "<", and the closing
+# ">" is followed by "(". Anything else (e.g. "A < 5 And B = 'x' And C > 3") is a
+# comparison. Values: a {...} group, a quoted string or a plain token.
+_PARAM_VALUE = r"(?:\{[^{}<>()]*\}|'[^']*'|\"[^\"]*\"|[^,{}<>()'\"\s]+)"
+_PARAM_PAIR = rf"[A-Za-z_]\w*\s*=\s*{_PARAM_VALUE}"
+_PARAM_BLOCK_RE = re.compile(
+    rf"(\s*)<(\s*{_PARAM_PAIR}(?:\s*,\s*{_PARAM_PAIR})*\s*)>(?=\s*\()")
 _FORMULA_KEYWORDS = frozenset({
     "and", "or", "not", "in", "between", "like", "is", "null", "true", "false",
     "notin", "notbetween", "notlike", "contains", "beginswith", "endswith",
