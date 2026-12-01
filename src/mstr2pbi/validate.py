@@ -366,8 +366,13 @@ class _Run:
     def rel(self, p: Path) -> str:
         return Path(os.path.relpath(p, self.root)).as_posix()
 
+    def err_text(self, e: Any) -> str:
+        """Exception text for an issue: PBIP folder prefix removed, then shortened."""
+        return _short(_strip_roots(str(e), (self.root_real, self.root)))
+
     def add(self, sev: Literal["error", "warning"], p: Path | str, msg: str) -> None:
-        self.issues.append(Issue(sev, p if isinstance(p, str) else self.rel(p), msg))
+        self.issues.append(Issue(sev, p if isinstance(p, str) else self.rel(p),
+                                 _strip_roots(msg, (self.root_real, self.root))))
 
     # -- confinement: nothing outside the .pbip's parent directory is ever read
     def inside(self, p: Path) -> bool:
@@ -388,7 +393,7 @@ class _Run:
             self.add("error", p, "file is missing")
             return False
         except OSError as e:
-            self.add("error", p, f"cannot read file: {_short(e)}")
+            self.add("error", p, f"cannot read file: {self.err_text(e)}")
             return False
         return True
 
@@ -400,7 +405,7 @@ class _Run:
         except UnicodeDecodeError:
             self.add("error", p, "file is not valid UTF-8")
         except OSError as e:
-            self.add("error", p, f"cannot read file: {_short(e)}")
+            self.add("error", p, f"cannot read file: {self.err_text(e)}")
         return None
 
     def load_json(self, p: Path) -> Any | None:
@@ -412,7 +417,7 @@ class _Run:
             try:
                 doc = json.loads(text)
             except (json.JSONDecodeError, RecursionError) as e:
-                self.add("error", p, f"invalid JSON: {_short(e)}")
+                self.add("error", p, f"invalid JSON: {self.err_text(e)}")
         self.docs[p] = doc
         return doc
 
@@ -531,7 +536,7 @@ class _Run:
         try:
             v = _validator(url)
         except Exception as e:  # corrupt vendored schema must not crash validation
-            self.add("warning", p, f"schema could not be loaded: {_short(e)}")
+            self.add("warning", p, f"schema could not be loaded: {self.err_text(e)}")
             return
         if v is None:
             sev = "error" if url.startswith("https://developer.microsoft.com/") else "warning"
@@ -541,7 +546,7 @@ class _Run:
         try:
             errs = sorted(v.iter_errors(doc), key=lambda e: (list(map(str, e.absolute_path)), e.message))
         except Exception as e:
-            self.add("error", p, f"schema validation failed: {_short(e)}")
+            self.add("error", p, f"schema validation failed: {self.err_text(e)}")
             return
         for e in errs[:_MAX_SCHEMA_ERRORS]:
             loc = "/".join(str(x) for x in e.absolute_path) or "(root)"
@@ -693,14 +698,27 @@ def _iter_fields(node: Any, where: str, depth: int = 0) -> Iterable[tuple[str, s
             yield from _iter_fields(v, f"{where}/{i}", depth + 1)
 
 
+def _strip_roots(msg: str, roots: Iterable[Path]) -> str:
+    """Issue messages never hold absolute paths: the PBIP folder prefix is removed (paths
+    become relative to it) from exception texts such as ``OSError`` messages."""
+    for root in sorted({str(r) for r in roots}, key=len, reverse=True):
+        msg = msg.replace(root + os.sep, "").replace(root + "/", "").replace(root, ".")
+    return msg
+
+
 def validate_pbip(pbip_path: Path) -> list[Issue]:
-    """Validate the PBIP at ``pbip_path``; returns issues sorted by (path, message)."""
+    """Validate the PBIP at ``pbip_path``; returns issues sorted by (path, message).
+    Issue paths are relative to the PBIP folder (never absolute)."""
+    pbip_path = Path(pbip_path)
     try:
-        run = _Run(Path(pbip_path))
+        run = _Run(pbip_path)
     except Exception as e:  # pragma: no cover - defensive
-        return [Issue("error", str(pbip_path), f"cannot validate: {_short(e)}")]
+        parent = pbip_path.parent
+        roots = (parent, Path(os.path.abspath(parent)), Path(os.path.realpath(parent)))
+        return [Issue("error", pbip_path.name,
+                      f"cannot validate: {_short(_strip_roots(str(e), roots))}")]
     try:
         run.run()
     except Exception as e:  # never crash on malformed input
-        run.add("error", run.pbip.name, f"validator internal error: {type(e).__name__}: {_short(e)}")
+        run.add("error", run.pbip.name, f"validator internal error: {type(e).__name__}: {run.err_text(e)}")
     return sorted(set(run.issues), key=lambda i: (i.path, i.message, i.severity))

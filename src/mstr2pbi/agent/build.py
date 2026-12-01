@@ -129,6 +129,33 @@ def build_backend(run_dir: Path) -> CompositeBackend:
     )
 
 
+GENERAL_PURPOSE_NAME = "general-purpose"
+# read-only source tools; the compile tool is added as the capped subagent variant
+GENERAL_PURPOSE_TOOLS = ("mstr_get_dossier", "mstr_get_object", "mstr_get_lineage",
+                         "snowflake_describe", "snowflake_view_ddl", "mysql_list_tables",
+                         "mysql_describe", "mysql_profile", "get_overrides",
+                         "validate_pbip_tool")
+GENERAL_PURPOSE_PROMPT = """You are a general-purpose helper of an MSTR -> Power BI
+migration. Research the question you are given with the read-only source tools and the
+run-directory files, and answer briefly; large content goes into a draft file. Never
+fabricate MySQL tables or columns, never write credentials, and never edit files written
+by the mstr2pbi tools. compile_pbip_from_spec here keeps one attempt in reserve for the
+orchestrator: use it only when asked to compile."""
+GENERAL_PURPOSE_DESCRIPTION = (
+    "General-purpose helper for multi-step research over the dossier, the source schemas "
+    "and the run-directory files (read-only source tools; capped compile attempts).")
+
+
+def _general_purpose_spec(tools_by_name: dict[str, Any], subagent_compile: Any) -> dict:
+    """Explicit ``general-purpose`` subagent. Without it Deep Agents adds a default one
+    that inherits every main tool, including the full-budget compile tool, and could
+    use the orchestrator's reserved compile attempt."""
+    tools = [tools_by_name[n] for n in GENERAL_PURPOSE_TOOLS if n in tools_by_name]
+    return {"name": GENERAL_PURPOSE_NAME, "description": GENERAL_PURPOSE_DESCRIPTION,
+            "system_prompt": GENERAL_PURPOSE_PROMPT, "tools": tools + [subagent_compile],
+            "skills": [SKILLS_ROUTE]}
+
+
 def _subagent_specs(tools_by_name: dict[str, Any], subagent_compile: Any = None) -> list[dict]:
     specs = []
     for sub in SUBAGENTS:
@@ -139,6 +166,8 @@ def _subagent_specs(tools_by_name: dict[str, Any], subagent_compile: Any = None)
         if subagent_compile is not None:
             tools = [subagent_compile if t.name == subagent_compile.name else t for t in tools]
         specs.append({**sub, "tools": tools, "skills": [SKILLS_ROUTE]})
+    if subagent_compile is not None:
+        specs.append(_general_purpose_spec(tools_by_name, subagent_compile))
     return specs
 
 

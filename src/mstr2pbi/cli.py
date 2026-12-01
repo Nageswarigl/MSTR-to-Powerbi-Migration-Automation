@@ -13,6 +13,12 @@
    (write ``validation.*`` if missing), tool notes, ``render_report``      -> 0 / 4 / 5
 MSTR logout and DB connection close always run (try/finally).
 
+Unexpected exceptions are reported as ``Unexpected error (<class name>)`` only (no message,
+no traceback; Typer's pretty exceptions with locals are disabled): exit 1 before the run
+dir exists, exit 5 after it (the post-steps still run). A crash of ``validate_pbip`` (exit
+4) or ``render_report`` inside the post-steps is reported by class name and does not skip
+the other post-steps.
+
 Secrets: never printed or logged. Every log record passes a redaction filter holding the
 explicit secret values from the settings (plus a Bearer/Authorization pattern) as a
 safety net; credentials files are only read through ``load_settings``.
@@ -89,7 +95,16 @@ _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 1
 _UNSAFE_CHARS = re.compile(r"[^\w.\- ]")
 _CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩﻿]")
 _BEARER = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+")
-_AUTH_HEADER = re.compile(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?)(?!bearer\b)[^\s'\",}]+")
+# credential-bearing keys: header (``Key: value``), ``key=value`` and JSON / dict-repr
+# (``"key": "value"``, also JSON-escaped ``\"key\": \"value\"``) forms
+_CRED_KEYS = r"authorization|x-mstr-authtoken|access_token|id_token|refresh_token"
+_CRED_KEY = rf"(?<!\w)(?:{_CRED_KEYS})\\?[\"']?\s*[:=]\s*"
+_CRED_QUOTED = re.compile(  # whole quoted value, up to the closing (possibly escaped) quote
+    rf"(?i)({_CRED_KEY}\\?[\"'])(?:[^\"'\\\n\r]|\\(?![\"']))*")
+_CRED_PLAIN = re.compile(  # unquoted: optional auth scheme + credential (Digest: whole line)
+    rf"(?i)({_CRED_KEY})(?![\\\"'])(?:digest\s+[^\n\r\"']*"
+    r"|(?:basic|bearer|negotiate|ntlm|token|aws4-hmac-sha256)\s+[^\s\"',;&}]+"
+    r"|[^\s\"',;&}]+)")
 
 
 class StorageMode(str, enum.Enum):
@@ -99,12 +114,16 @@ class StorageMode(str, enum.Enum):
 
 app = typer.Typer(
     name="mstr2pbi", no_args_is_help=True, add_completion=False,
+    # never render tracebacks with local variables (they hold settings and secrets)
+    pretty_exceptions_enable=False, pretty_exceptions_show_locals=False,
     help="Migrate a MicroStrategy dossier to a Power BI Project (PBIP) folder.")
 
 
 # ---------------------------------------------------------------- logging / redaction
 class RedactingFilter(logging.Filter):
-    """Replace explicit secret values (and Bearer/Authorization values) in every record."""
+    """Replace explicit secret values, Authorization credentials (any scheme), Bearer
+    tokens and X-MSTR-AuthToken / access_token / id_token / refresh_token values in
+    every record."""
 
     def __init__(self, secrets: list[str] | None = None):
         super().__init__()
@@ -118,8 +137,9 @@ class RedactingFilter(logging.Filter):
         for s in self.secrets:
             if s in text:
                 text = text.replace(s, "***")
-        text = _BEARER.sub(r"\1***", text)
-        return _AUTH_HEADER.sub(r"\1***", text)
+        text = _CRED_QUOTED.sub(r"\1***", text)
+        text = _CRED_PLAIN.sub(r"\1***", text)
+        return _BEARER.sub(r"\1***", text)
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -179,6 +199,12 @@ def _exc_label(exc: BaseException) -> str:
     if inner is not None and type(inner).__name__ != name:
         return f"{name}: {type(inner).__name__}"
     return name
+
+
+def _unexpected(exc: BaseException) -> str:
+    """Short message for an unexpected failure: the class name only (no message, no
+    traceback: either may contain host names, paths or credentials)."""
+    return f"Unexpected error ({type(exc).__name__})"
 
 
 class _Fail(Exception):
@@ -392,33 +418,57 @@ def finish_run(run_dir: Path, *, mode: str, agent_error: str | None,
         _flag_spec(run_dir, DIRECTQUERY_FLAG)
     pbip = _find_pbip(run_dir)
     issues: list[Issue] | None = None
+    validation_error: str | None = None
     if pbip is not None:
-        issues = validate_pbip(pbip)
-        _write_validation_if_missing(run_dir, pbip, issues, secrets)
+        try:
+            issues = validate_pbip(pbip)
+            _write_validation_if_missing(run_dir, pbip, issues, secrets)
+        except Exception as exc:  # noqa: BLE001 - report the class, keep the other post-steps
+            validation_error = f"Validation failed ({type(exc).__name__})"
+            log.error("%s", validation_error)
+            notes.append(f"{validation_error}; the PBIP was not validated by the CLI.")
     else:
         notes.append("No PBIP was produced by this run (exit code 5). The sections below "
                      "show what was gathered; fix the problems listed and re-run.")
     if notes:
-        _append_tool_notes(run_dir, notes)
-    report = render_report(run_dir, secrets=secrets)
+        try:
+            _append_tool_notes(run_dir, notes)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Could not write the tool notes (%s)", type(exc).__name__)
+    report: Path | None = None
+    report_error: str | None = None
+    try:
+        report = render_report(run_dir, secrets=secrets)
+    except Exception as exc:  # noqa: BLE001 - report the class, keep the other post-steps
+        report_error = f"REPORT.md could not be written ({type(exc).__name__})"
+        _err(report_error)
 
     errors = sum(1 for i in issues or [] if i.severity == "error")
     warnings = len(issues or []) - errors
     flagged = _count_flagged(run_dir)
     if agent_error or pbip is None:
         code = EXIT_NO_PBIP
-    elif errors:
+    elif errors or validation_error:
         code = EXIT_VALIDATION
     else:
         code = EXIT_OK
+
+    def show(value: Any) -> str:
+        return clean_text(value, secrets)
+
     typer.echo("")
-    typer.echo(f"Run folder:    {run_dir}")
-    typer.echo(f"PBIP:          {pbip.resolve() if pbip else 'not produced'}")
-    typer.echo(f"Validation:    {errors} error(s), {warnings} warning(s)" if issues is not None
-               else "Validation:    not run (no PBIP)")
+    typer.echo(f"Run folder:    {show(run_dir)}")
+    typer.echo(f"PBIP:          {show(pbip.resolve()) if pbip else 'not produced'}")
+    if validation_error:
+        typer.echo(f"Validation:    {validation_error}")
+    else:
+        typer.echo(f"Validation:    {errors} error(s), {warnings} warning(s)"
+                   if issues is not None else "Validation:    not run (no PBIP)")
     typer.echo(f"Flagged items: {flagged if flagged is not None else 'unknown'} (see REPORT.md)")
-    typer.echo(f"Report:        {report.resolve()}")
-    verdict = {EXIT_OK: "OK", EXIT_VALIDATION: "PBIP has validation errors",
+    typer.echo(f"Report:        {show(report.resolve()) if report else report_error}")
+    verdict = {EXIT_OK: "OK",
+               EXIT_VALIDATION: ("PBIP could not be validated" if validation_error
+                                 else "PBIP has validation errors"),
                EXIT_NO_PBIP: "no usable PBIP"}[code]
     typer.echo(f"Result:        {verdict} (exit code {code})")
     return code
@@ -490,7 +540,8 @@ def _migrate(dossier: str, *, interactive: bool, out: Path | None, mode: str, co
     except Exception as exc:  # noqa: BLE001
         raise _Fail(EXIT_LLM, f"LLM preflight failed ({_exc_label(exc)}); {HINT_LLM}") from None
 
-    mstr = snowflake = mysql = None
+    mstr = None
+    opened: list[Any] = [None, None]  # Snowflake, MySQL (created once the run dir exists)
     try:
         try:
             mstr = MstrClient(settings.mstr)
@@ -499,33 +550,56 @@ def _migrate(dossier: str, *, interactive: bool, out: Path | None, mode: str, co
                                      f"{HINT_MSTR}") from None
         dossier_id = _resolve(mstr, dossier, secrets)
         name = _dossier_name(mstr, dossier_id)
-        log.info("Dossier %s resolved%s", dossier_id, " (" + name + ")" if name else "")
+        log.info("Dossier %s resolved%s", clean_text(dossier_id, secrets),
+                 " (" + clean_text(name, secrets, limit=200) + ")" if name else "")
         run_dir = prepare_run_dir(out, name or dossier_id, dossier_id)
-        log.info("Run folder: %s", run_dir)
-        ovr = Path(overrides) if overrides else Path(config).resolve().parent / "overrides.yaml"
-        snowflake = SnowflakeMetadata(settings)
-        mysql = MysqlMetadata(settings)
-        ctx = RunContext(settings=settings, run_dir=run_dir, mstr=mstr, snowflake=snowflake,
-                         mysql=mysql, overrides_path=ovr)
-        agent_error: str | None = None
+        log.info("Run folder: %s", clean_text(run_dir, secrets))
         try:
-            agent = build_agent(settings, ctx, interactive, model=llm)
-            prompt = task_prompt(dossier_id, dossier_name=name, notes=notes, mode=mode,
-                                 interactive=interactive)
-            log.info("Running the migration agent (%s mode%s)", mode,
-                     ", interactive" if interactive else "")
-            state = run_agent(agent, prompt, thread_id=f"{run_dir.name}-{uuid.uuid4().hex[:8]}",
-                              on_interrupt=make_interrupt_handler(secrets) if interactive else None)
-            log.info("Agent finished: %s", clean_text(_final_message(state), secrets, limit=500))
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report, keep going
-            agent_error = ("aborted by the user"
-                           if isinstance(exc, (KeyboardInterrupt, typer.Abort))
-                           else _exc_label(exc))
-            log.error("Agent run failed (%s)", agent_error)
-            log.debug("Agent failure details", exc_info=True)
-        return finish_run(run_dir, mode=mode, agent_error=agent_error, secrets=secrets)
+            return _run_in_dir(run_dir, settings, secrets, llm, mstr, dossier_id, name,
+                               interactive=interactive, mode=mode, config=config,
+                               overrides=overrides, notes=notes, opened=opened)
+        except Exception as exc:  # noqa: BLE001 - the run dir exists: still run the post-steps
+            label = _unexpected(exc)
+            _err(label)
+            try:
+                return finish_run(run_dir, mode=mode, agent_error=label, secrets=secrets)
+            except Exception as exc2:  # noqa: BLE001
+                _err(_unexpected(exc2))
+                return EXIT_NO_PBIP
     finally:
-        _close_sources(mstr, snowflake, mysql)
+        _close_sources(mstr, *opened)
+
+
+def _run_in_dir(run_dir: Path, settings: Settings, secrets: list[str], llm: Any, mstr: Any,
+                dossier_id: str, name: str | None, *, interactive: bool, mode: str,
+                config: Path, overrides: Path | None, notes: str | None,
+                opened: list[Any]) -> int:
+    """Steps 5-6 of ``migrate`` once the run dir exists. ``opened`` receives the Snowflake
+    and MySQL sources (closed by the caller)."""
+    ovr = Path(overrides) if overrides else Path(config).resolve().parent / "overrides.yaml"
+    snowflake = SnowflakeMetadata(settings)
+    opened[0] = snowflake
+    mysql = MysqlMetadata(settings)
+    opened[1] = mysql
+    ctx = RunContext(settings=settings, run_dir=run_dir, mstr=mstr, snowflake=snowflake,
+                     mysql=mysql, overrides_path=ovr)
+    agent_error: str | None = None
+    try:
+        agent = build_agent(settings, ctx, interactive, model=llm)
+        prompt = task_prompt(dossier_id, dossier_name=name, notes=notes, mode=mode,
+                             interactive=interactive)
+        log.info("Running the migration agent (%s mode%s)", mode,
+                 ", interactive" if interactive else "")
+        state = run_agent(agent, prompt, thread_id=f"{run_dir.name}-{uuid.uuid4().hex[:8]}",
+                          on_interrupt=make_interrupt_handler(secrets) if interactive else None)
+        log.info("Agent finished: %s", clean_text(_final_message(state), secrets, limit=500))
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - report, keep going
+        agent_error = ("aborted by the user"
+                       if isinstance(exc, (KeyboardInterrupt, typer.Abort))
+                       else _exc_label(exc))
+        log.error("Agent run failed (%s)", agent_error)
+        log.debug("Agent failure details", exc_info=True)
+    return finish_run(run_dir, mode=mode, agent_error=agent_error, secrets=secrets)
 
 
 CONFIG_OPT = typer.Option(Path("config.yaml"), "--config", envvar="MSTR2PBI_CONFIG",
@@ -564,6 +638,9 @@ def migrate(
         except _Fail as fail:
             _err(fail.message)
             code = fail.code
+        except Exception as exc:  # noqa: BLE001 - never a traceback or exception message
+            _err(_unexpected(exc))
+            code = EXIT_ERROR
     raise typer.Exit(code)
 
 
@@ -609,30 +686,40 @@ def preflight_cmd(
     """Check the LLM (token + one tool-calling request) and optionally the data sources."""
     with _logging(verbose) as flt:
         try:
-            settings = _load(config, creds_dir)
+            code = _preflight(config, creds_dir, check_sources, flt)
         except _Fail as fail:
             _err(fail.message)
-            raise typer.Exit(EXIT_ERROR) from None
-        flt.set_secrets(secret_values(settings))
-        results: list[tuple[str, bool, str, str]] = [("LLM", *_check_llm(settings))]
-        if check_sources:
-            results.append(("MSTR", *_check_source(lambda: _LoginProbe(settings), "probe",
-                                                   "close", HINT_MSTR)))
-            results.append(("Snowflake", *_check_source(lambda: SnowflakeMetadata(settings),
-                                                        "list_objects", "close", HINT_SNOWFLAKE)))
-            results.append(("MySQL", *_check_source(lambda: MysqlMetadata(settings),
-                                                    "list_tables", "close", HINT_MYSQL)))
-        secrets = flt.secrets
-        for system, ok, label, hint in results:
-            if ok:
-                typer.echo(f"{system}: PASS")
-            else:
-                typer.echo(f"{system}: FAIL ({clean_text(label, secrets)}) - {hint}")
-        failed = [r for r in results if not r[1]]
-        if failed:
-            _err(f"{len(failed)} check(s) failed.")
-            raise typer.Exit(EXIT_ERROR)
-        typer.echo("OK")
+            code = fail.code
+        except Exception as exc:  # noqa: BLE001 - never a traceback or exception message
+            _err(_unexpected(exc))
+            code = EXIT_ERROR
+    raise typer.Exit(code)
+
+
+def _preflight(config: Path, creds_dir: Path | None, check_sources: bool,
+               flt: RedactingFilter) -> int:
+    settings = _load(config, creds_dir)
+    flt.set_secrets(secret_values(settings))
+    results: list[tuple[str, bool, str, str]] = [("LLM", *_check_llm(settings))]
+    if check_sources:
+        results.append(("MSTR", *_check_source(lambda: _LoginProbe(settings), "probe",
+                                               "close", HINT_MSTR)))
+        results.append(("Snowflake", *_check_source(lambda: SnowflakeMetadata(settings),
+                                                    "list_objects", "close", HINT_SNOWFLAKE)))
+        results.append(("MySQL", *_check_source(lambda: MysqlMetadata(settings),
+                                                "list_tables", "close", HINT_MYSQL)))
+    secrets = flt.secrets
+    for system, ok, label, hint in results:
+        if ok:
+            typer.echo(f"{system}: PASS")
+        else:
+            typer.echo(f"{system}: FAIL ({clean_text(label, secrets)}) - {hint}")
+    failed = [r for r in results if not r[1]]
+    if failed:
+        _err(f"{len(failed)} check(s) failed.")
+        return EXIT_ERROR
+    typer.echo("OK")
+    return EXIT_OK
 
 
 class _LoginProbe:

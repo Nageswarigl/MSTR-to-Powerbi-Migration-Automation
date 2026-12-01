@@ -29,6 +29,9 @@ class SnowflakeSettings(BaseModel):
     schema_: str | None = Field(default=None, alias="schema")
     private_key: SecretStr
     passphrase: SecretStr | None = None
+    # seconds; optional (old creds/config files without them keep working)
+    login_timeout: int = 60
+    network_timeout: int = 120
 
     model_config = {"populate_by_name": True}
 
@@ -41,6 +44,8 @@ class MysqlSettings(BaseModel):
     password: SecretStr
     # seconds; keep short so an unreachable server (network/VPN/IP allow-list) fails fast
     connect_timeout: int = 10
+    # seconds per read/write on an open connection (used for both); a stalled query fails
+    read_timeout: int = 120
 
 
 class LlmSettings(BaseModel):
@@ -95,7 +100,7 @@ def _read_creds(creds_dir: Path, section: str) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"Credentials file not found: {path}")
     try:
-        content = json.loads(path.read_text())
+        content = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         # do not echo file contents
         raise ValueError(f"Credentials file {path} is not valid JSON (line {exc.lineno})") from None
@@ -106,7 +111,7 @@ def _read_creds(creds_dir: Path, section: str) -> dict:
 
 def load_settings(config_path: Path, creds_dir: Path | None = None) -> Settings:
     config_path = Path(config_path)
-    data: dict[str, Any] = yaml.safe_load(config_path.read_text()) or {}
+    data: dict[str, Any] = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     creds_dir = Path(creds_dir) if creds_dir else config_path.resolve().parent
     for section in _CREDS_SECTIONS:
         merged = _read_creds(creds_dir, section)

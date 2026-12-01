@@ -285,6 +285,26 @@ def _validation_problems(exc: ValidationError, limit: int = 12) -> str:
     return "; ".join(items) + (f"; (+{more} more)" if more > 0 else "")
 
 
+MYSQL_DEFAULT_PORT = 3306
+
+
+def mysql_server(host: str, port: int | None) -> str:
+    """The ``server`` argument of ``MySQL.Database``: ``host`` for the default port,
+    ``host:port`` otherwise. Bare IPv6 addresses are bracketed (``[::1]:3307``); a host
+    that already carries a port (``host:3310``, ``[::1]:3310``) is kept as given."""
+    host = host.strip()
+    if port is None or port == MYSQL_DEFAULT_PORT:
+        return host
+    if host.startswith("["):
+        return host if not host.endswith("]") else f"{host}:{port}"
+    colons = host.count(":")
+    if colons >= 2:  # bare IPv6 literal
+        return f"[{host}]:{port}"
+    if colons == 1:  # already host:port
+        return host
+    return f"{host}:{port}"
+
+
 def load_spec_draft(ctx: RunContext, vpath: str) -> ReportSpec:
     """Read a spec draft (with optional ``include`` parts) and build a valid ReportSpec."""
     data = _load_json_file(ctx, vpath)
@@ -314,7 +334,7 @@ def load_spec_draft(ctx: RunContext, vpath: str) -> ReportSpec:
                 if note and isinstance(flags, list):
                     flags.append(f"measure {m.get('name')!r}: {note}")
     # host/database are configuration, not the agent's decision
-    data["mysql_host"] = ctx.settings.mysql.host
+    data["mysql_host"] = mysql_server(ctx.settings.mysql.host, ctx.settings.mysql.port)
     data["mysql_database"] = ctx.settings.mysql.database
     if not data.get("name"):
         dossier = ctx.run_dir / DOSSIER_FILE
@@ -367,6 +387,60 @@ def _validate_and_record(ctx: RunContext, pbip: Path) -> str:
     return summary
 
 
+def _commit(ctx: RunContext, build: Path, files: dict[str, str]) -> None:
+    """Install ``build/pbip`` as ``/pbip`` and ``files`` (name -> text) as top-level run
+    files, all or nothing.
+
+    The texts are first written to staging files inside the hidden build dir (a failure
+    there touches nothing). Then the folder swap and the file replaces run; on ANY
+    exception from that point the previous ``/pbip`` (kept in ``build/previous``) and the
+    previous bytes of every file are restored before the exception propagates."""
+    staged: dict[str, Path] = {}
+    build_rel = build.relative_to(ctx.run_dir).as_posix()
+    for name, text in files.items():
+        staged[name] = resolve_run_path(ctx, _write_text(ctx, f"{build_rel}/staged-{name}", text))
+    final_dir = ctx.run_dir / PBIP_DIR
+    previous = build / "previous"
+    old: dict[str, bytes | None] = {}
+    for name in files:
+        target = ctx.run_dir / name
+        old[name] = target.read_bytes() if target.is_file() else None
+    had_previous = final_dir.exists()
+    installed = False
+    try:
+        if had_previous:
+            os.replace(final_dir, previous)
+        os.replace(build / PBIP_DIR, final_dir)
+        installed = True
+        for name, src in staged.items():
+            os.replace(src, ctx.run_dir / name)
+    except BaseException:
+        _rollback(ctx, build, final_dir, previous, had_previous, installed, old)
+        raise
+
+
+def _rollback(ctx: RunContext, build: Path, final_dir: Path, previous: Path,
+              had_previous: bool, installed: bool, old: dict[str, bytes | None]) -> None:
+    """Best effort: put the previous ``/pbip`` and files back (see :func:`_commit`)."""
+    try:
+        if installed and final_dir.exists():
+            os.replace(final_dir, build / "rejected")
+        if had_previous and previous.exists() and not final_dir.exists():
+            os.replace(previous, final_dir)
+    except OSError:
+        pass
+    for name, data in old.items():
+        target = ctx.run_dir / name
+        try:
+            if data is None:
+                if target.is_file():
+                    target.unlink()
+            elif not target.is_file() or target.read_bytes() != data:
+                target.write_bytes(data)
+        except OSError:
+            pass
+
+
 def compile_spec(ctx: RunContext, spec_path: str, limit: int = MAX_COMPILE_ATTEMPTS) -> str:
     """Draft -> validated spec -> PBIP, committed only when the compiler succeeds.
 
@@ -403,13 +477,8 @@ def compile_spec(ctx: RunContext, spec_path: str, limit: int = MAX_COMPILE_ATTEM
         final_pbip = final_dir / built.name
         as_json, text, summary = _validation_outputs(ctx, validate_pbip(built),
                                                      _vpath(ctx, final_pbip))
-        # commit: swap the folder in, then write the spec and validation results
-        if final_dir.exists():
-            os.replace(final_dir, build / "previous")
-        os.replace(build / PBIP_DIR, final_dir)
-        _write_text(ctx, SPEC_FILE, spec.model_dump_json(indent=2))
-        _write_text(ctx, VALIDATION_JSON, as_json)
-        _write_text(ctx, VALIDATION_TXT, text)
+        _commit(ctx, build, {SPEC_FILE: spec.model_dump_json(indent=2),
+                             VALIDATION_JSON: as_json, VALIDATION_TXT: text})
     finally:
         shutil.rmtree(build, ignore_errors=True)
     parts = [f"Compiled {_vpath(ctx, final_pbip)} from /{SPEC_FILE} (compile "

@@ -13,6 +13,8 @@ Policy (top-level names in the run directory, compared after normalisation):
 * write-denied: the code-owned files (01_dossier.json, 02_schemas.json, 03_mapping.json,
   04_spec.json, REPORT.md), any ``validation*`` entry, and the ``pbip``, ``sources`` and
   ``skills`` entries and everything below them.
+* the run directory itself (``/``, ``.``, ``//`` ...) can never be written or deleted,
+  nor can a folder that contains a code-owned or hidden entry at any depth.
 * read- and write-denied, and hidden from ls/glob/grep: credential-like names at any
   depth (``*creds*``, ``*credential*``, ``*secret*``, ``*password*``, ``.env``,
   ``*.env``, ``*.pem``, ``*.key``) and the compiler's private build folders
@@ -21,6 +23,7 @@ Policy (top-level names in the run directory, compared after normalisation):
 from __future__ import annotations
 
 import asyncio
+import os
 import posixpath
 import unicodedata
 from pathlib import Path
@@ -98,10 +101,29 @@ class GuardedFilesystemBackend(FilesystemBackend):
         rels = self._rels(key)
         if any(is_hidden(r) for r in rels):
             return _DENIED.format(path=key, why="protected (credentials or private build data)")
+        if write and any(r == "" for r in rels):
+            return _DENIED.format(path=key, why="the run directory itself (it can never be "
+                                  "written, overwritten or deleted)")
         if write and any(is_code_owned(r) for r in rels):
             return _DENIED.format(path=key, why="written only by mstr2pbi tools (read-only "
                                   "for the agent; write a draft file instead)")
         return None
+
+    def _holds_code_owned(self, key: str) -> bool:
+        """True if ``key`` resolves to a directory that contains a code-owned or hidden
+        entry at any depth (deleting it would remove them recursively)."""
+        try:
+            full = self._resolve_path(key)
+            if full.is_symlink() or not full.is_dir():
+                return False
+            for dirpath, dirnames, filenames in os.walk(full, followlinks=False):
+                for name in dirnames + filenames:
+                    rel = (Path(dirpath) / name).relative_to(self.cwd).as_posix()
+                    if is_code_owned(rel) or is_hidden(rel):
+                        return True
+        except (ValueError, OSError):
+            return True  # cannot inspect it: do not delete it
+        return False
 
     def _visible(self, path: str) -> bool:
         return not is_hidden(path)
@@ -164,6 +186,10 @@ class GuardedFilesystemBackend(FilesystemBackend):
     def delete(self, file_path: str) -> DeleteResult:
         if err := self._deny(file_path, write=True):
             return DeleteResult(error=err)
+        if self._holds_code_owned(file_path):
+            return DeleteResult(error=_DENIED.format(
+                path=file_path, why="a folder that contains files written only by mstr2pbi "
+                "tools or protected files"))
         return super().delete(file_path)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:

@@ -73,6 +73,7 @@ role), so nothing is dropped, but use the names above.
 Every binding is an object: `{"table": "<MySQL table>", "column": "<column>"}` or
 `{"measure": "<measure name>"}`. Metrics bind as measures (create one per metric), not as
 raw numeric columns.
+RULE: the Y/Values roles of charts and cards (`values`, `x`, `y`, `size`, gauge `min`/`max`/`target`) must be MEASURES (`{"measure": ...}`), never bare columns; column refs belong only in the Category/Group/Rows roles (`category`, `series`, `legend`, `rows`, `columns`, `group`, `details`; table `values` and slicer `values` are the exceptions above).
 
 ## Step 3: layout
 

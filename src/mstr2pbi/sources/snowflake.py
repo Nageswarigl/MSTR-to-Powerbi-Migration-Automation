@@ -46,7 +46,8 @@ class SnowflakeMetadata:
             kwargs = {"account": s.account, "user": s.user,
                       "private_key": _private_key_der(
                           s.private_key.get_secret_value(),
-                          s.passphrase.get_secret_value() if s.passphrase else None)}
+                          s.passphrase.get_secret_value() if s.passphrase else None),
+                      "login_timeout": s.login_timeout, "network_timeout": s.network_timeout}
             for k, v in (("role", s.role), ("warehouse", s.warehouse),
                          ("database", s.database), ("schema", s.schema_)):
                 if v:

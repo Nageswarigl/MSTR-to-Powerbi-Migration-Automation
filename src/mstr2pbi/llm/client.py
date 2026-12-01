@@ -16,6 +16,13 @@ class PreflightError(RuntimeError):
 def get_llm(settings: Settings, *, http_client: httpx.Client | None = None,
             token_provider: TokenProvider | None = None) -> ChatOpenAI:
     s = settings.llm
+    # both are sent as X-Digitalai-* headers on every request; empty ones are rejected
+    # by the service with an unhelpful error, so fail here with a clear message
+    missing = [f"llm.{k}" for k in ("account_id", "app_name")
+               if not (getattr(s, k) or "").strip()]
+    if missing:
+        raise PreflightError(f"{' and '.join(missing)} must be set in the config "
+                             "(sent as the X-Digitalai-Account-ID / X-Digitalai-AppName headers)")
     provider = token_provider or TokenProvider(s)
     extra = {"http_client": http_client} if http_client is not None else {}
     # Callable api_key is invoked by the OpenAI SDK per request, so the token

@@ -8,13 +8,24 @@ Endpoints and response shapes are documented in ``docs/mstr-api-findings.md``.
      "instance":       {"datasets": {...}, "layouts": [...]}  # trimmed instance payload
      "visualizations": {vizKey: trimmed visualization definition (no data)},
      "prompts":        GET /documents/{id}/prompts,
-     "errors":         [str, ...]}                      # non-fatal fetch problems
+     "errors":         [str, ...],                      # non-fatal fetch problems
+     "visualization_errors": {vizKey: str}}             # per-visualisation fetch failures
+
+Transient failures of idempotent GETs (HTTP 429/502/503/504, timeouts, connection
+errors) are retried up to ``MAX_RETRIES`` times with exponential backoff (1, 2, 4 s),
+honouring a numeric ``Retry-After`` capped at ``MAX_RETRY_WAIT`` seconds. POSTs (login,
+instance creation) are never retried: creating an instance is not idempotent. A
+visualisation whose definition still cannot be fetched is recorded in ``errors`` and
+``visualization_errors`` and normalised with ``raw.fetch_error`` (REPORT.md flags it), so
+it is never silently treated as a visual without bindings.
 
 ``normalize_dossier`` turns a bundle (or a bare v2 definition) into ``models.Dossier``.
 """
 from __future__ import annotations
 
 import re
+import time
+from collections.abc import Callable
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
@@ -32,6 +43,10 @@ OBJECT_TYPES = {
 }
 _ID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 TIMEOUT = 120
+MAX_RETRIES = 3            # retries after the first attempt (idempotent GETs only)
+RETRY_BACKOFF = 1.0        # seconds; doubled per retry
+MAX_RETRY_WAIT = 30.0      # cap for Retry-After and backoff
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
 
 
 class MstrError(RuntimeError):
@@ -86,11 +101,13 @@ def _error_detail(resp: requests.Response) -> str:
 
 
 class MstrClient:
-    def __init__(self, settings: MstrSettings, session: requests.Session | None = None):
+    def __init__(self, settings: MstrSettings, session: requests.Session | None = None,
+                 sleep: Callable[[float], Any] = time.sleep):
         self.settings = settings
         self.base = api_base_url(settings.url)
         self.session = session or requests.Session()
         self._token: str | None = None
+        self._sleep = sleep
 
     # ---------- auth / transport ----------
     def login(self) -> None:
@@ -127,8 +144,23 @@ class MstrClient:
         if not self._token:
             self.login()
         headers = {"X-MSTR-ProjectID": project}
-        resp = self.session.request(method, f"{self.base}{path}", headers=headers,
-                                    timeout=TIMEOUT, **kw)
+        retries = MAX_RETRIES if method.upper() == "GET" else 0
+        attempt = 0
+        while True:
+            try:
+                resp = self.session.request(method, f"{self.base}{path}", headers=headers,
+                                            timeout=TIMEOUT, **kw)
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt >= retries:
+                    raise
+                self._sleep(_retry_wait(None, attempt))
+                attempt += 1
+                continue
+            if resp.status_code in RETRY_STATUSES and attempt < retries:
+                self._sleep(_retry_wait(resp, attempt))
+                attempt += 1
+                continue
+            break
         if resp.status_code == 401 and retry_auth:  # session expired: log in again once
             self._token = None
             return self._request(method, path, retry_auth=False, **kw)
@@ -147,7 +179,9 @@ class MstrClient:
         return self._get(f"/objects/{id}", type=int(t))
 
     def find_dossier(self, id_or_name: str) -> str:
-        """Return the dossier ID for an ID or an exact (case-insensitive) name."""
+        """Return the dossier ID for an ID or an exact (case-insensitive) name. Leading
+        and trailing whitespace (incl. newlines from copy/paste) is ignored."""
+        id_or_name = id_or_name.strip()
         if _ID_RE.match(id_or_name):
             dossier_id = id_or_name.upper()
             try:
@@ -177,6 +211,7 @@ class MstrClient:
         definition = self._get(f"/v2/dossiers/{dossier_id}/definition")
         iid = self._create_instance(dossier_id)
         errors: list[str] = []
+        viz_errors: dict[str, str] = {}
         instance = _trim_instance(self._get(f"/dossiers/{dossier_id}/instances/{iid}"))
         visualizations: dict[str, dict] = {}
         for chapter in definition.get("chapters", []):
@@ -186,15 +221,20 @@ class MstrClient:
                             f"{chapter['key']}/visualizations/{viz['key']}")
                     try:
                         visualizations[viz["key"]] = _trim_viz(self._get(path, limit=1))
-                    except MstrHttpError as exc:
-                        errors.append(f"visualization {viz['key']}: {exc}")
+                    except (MstrHttpError, requests.RequestException) as exc:
+                        msg = (str(exc) if isinstance(exc, MstrHttpError) else
+                               f"MSTR GET {path} failed after {MAX_RETRIES + 1} attempts "
+                               f"({type(exc).__name__})")
+                        errors.append(f"visualization {viz['key']}: {msg}")
+                        viz_errors[viz["key"]] = msg
         try:
             prompts = self._get(f"/documents/{dossier_id}/prompts") or []
         except MstrHttpError as exc:
             prompts = []
             errors.append(f"prompts: {exc}")
         return {"definition": definition, "instance": instance,
-                "visualizations": visualizations, "prompts": prompts, "errors": errors}
+                "visualizations": visualizations, "prompts": prompts, "errors": errors,
+                "visualization_errors": viz_errors}
 
     # ---------- lineage ----------
     def get_lineage(self, dossier_id: str) -> dict:
@@ -215,6 +255,20 @@ class MstrClient:
                 entry["sql"] = entry["sql"] or _model_sql(model)
             out.append(entry)
         return {"datasets": out}
+
+
+def _retry_wait(resp: requests.Response | None, attempt: int) -> float:
+    """Seconds to wait before retry ``attempt + 1``: a numeric ``Retry-After`` if the
+    server sent one, else exponential backoff; capped at ``MAX_RETRY_WAIT``."""
+    raw = resp.headers.get("Retry-After") if resp is not None else None
+    try:
+        wait = float(raw) if raw is not None else None
+    except ValueError:
+        wait = None
+    if wait is None or wait < 0:
+        wait = RETRY_BACKOFF * 2 ** attempt
+    wait = min(wait, MAX_RETRY_WAIT)
+    return int(wait) if wait == int(wait) else wait
 
 
 # ---------- trimming helpers (drop data values and formatting) ----------
@@ -403,12 +457,14 @@ def _bindings(grid: dict, cat: _Catalog, raw: dict) -> dict[str, list[FieldRef]]
 
 
 def _visual(viz: dict, stack: dict | None, chapter_key: str, cat: _Catalog,
-            vizdefs: dict) -> Visual:
+            vizdefs: dict, vizerrs: dict | None = None) -> Visual:
     vdef = vizdefs.get(viz["key"])
     unit = cat.units.get(viz["key"])
     mstr_type = (viz.get("visualizationType") or (vdef or {}).get("visualizationType")
                  or ((unit or {}).get("vis") or {}).get("vn") or "unknown")
     raw: dict[str, Any] = {"chapter_key": chapter_key, "binding_missing": vdef is None}
+    if vdef is None and (vizerrs or {}).get(viz["key"]):
+        raw["fetch_error"] = str(vizerrs[viz["key"]])
     if viz.get("selector"):
         raw["selector"] = viz["selector"]
     if stack:
@@ -458,6 +514,7 @@ def normalize_dossier(raw: dict) -> Dossier:
     d = bundle["definition"]
     instance = bundle.get("instance") or {}
     vizdefs = bundle.get("visualizations") or {}
+    vizerrs = bundle.get("visualization_errors") or {}
     cat = _Catalog(instance)
     chapters = d.get("chapters", []) or []
     multi = len(chapters) > 1
@@ -468,7 +525,7 @@ def normalize_dossier(raw: dict) -> Dossier:
         for pg in ch.get("pages", []) or []:
             visuals, filters = [], list(ch_filters)
             for viz, stack in _page_visualizations(pg):
-                visuals.append(_visual(viz, stack, ch.get("key", ""), cat, vizdefs))
+                visuals.append(_visual(viz, stack, ch.get("key", ""), cat, vizdefs, vizerrs))
                 if viz.get("selector"):
                     filters.append(_viz_filter(viz))
             for fld in _container_items(pg, "fields"):

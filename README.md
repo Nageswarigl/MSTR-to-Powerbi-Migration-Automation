@@ -25,9 +25,13 @@ Design: `docs/superpowers/specs/2026-12-01-mstr-to-powerbi-migrator-design.md`.
 Requires Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-uv sync                    # creates .venv and installs mstr2pbi + dependencies
+uv sync                    # creates .venv and installs mstr2pbi + the locked dependencies
 uv run mstr2pbi --help
 ```
+
+Use `uv sync` (it installs the exact versions in `uv.lock`). `deepagents`, `langgraph`,
+`langchain-core` and `langchain-openai` are pinned to the tested release lines because the
+agent wiring depends on their pre-1.0 / fast-moving APIs.
 
 Without uv: `python -m venv .venv && .venv/bin/pip install -e .`, then run `.venv/bin/mstr2pbi`.
 
@@ -56,9 +60,30 @@ Optional settings in `config.yaml`:
 
 - `mysql.connect_timeout`: seconds to wait for a MySQL connection (default 10). An
   unreachable server fails fast.
+- `mysql.read_timeout`: seconds a MySQL read or write on an open connection may take
+  (default 120; used for both).
+- `snowflake.login_timeout` / `snowflake.network_timeout`: seconds for the Snowflake login
+  (default 60) and for each network request (default 120). They can also be set in
+  `snowflake_creds.json`; existing files without them keep working.
 - `sampling.profiles`: aggregate column profiles (distinct count, min/max, null rate) are
   sent to the LLM. Default `true`.
 - `sampling.sample_rows`: raw sample rows. Default `0`, which means none are sent.
+
+## Privacy: what reaches the LLM and REPORT.md
+
+- Never: passwords, keys, tokens or other credentials (they are redacted from every tool
+  result, log line and artifact).
+- Metadata: dossier structure, object names and IDs, metric formulas, lineage SQL,
+  Snowflake view DDL and MySQL table/column names and types.
+- Dossier configuration that can contain business values: filter and selector `values`
+  (the selected element names) and each visualization's `viewFilterSummary` /
+  `metricLimitSummary` come from the dossier definition and reach the LLM and
+  `REPORT.md`. These are dossier settings, not row samples.
+- Column profiles: with `sampling.profiles: true` (the default) profiling runs
+  `COUNT(DISTINCT)`, `MIN`, `MAX` and null counts over the **full** MySQL tables, and
+  the results (including the min/max values) are sent to the LLM. Set
+  `sampling.profiles: false` to disable profiling.
+- Raw rows: only when `sampling.sample_rows` is greater than 0 (default 0: none).
 
 ## Check connectivity first
 
@@ -187,11 +212,11 @@ The target is Power BI Desktop 2.159 (October 2026), x64.
 | Code | Meaning |
 | --- | --- |
 | 0 | A PBIP was produced and validation found no errors. |
-| 1 | Configuration or usage problem: missing or invalid config or creds, `--out` not empty, or a failing `preflight` check. |
+| 1 | Configuration or usage problem: missing or invalid config or creds, `--out` not empty, or a failing `preflight` check. Also an unexpected error before the run folder exists (printed as `Unexpected error (<class name>)`). |
 | 2 | The dossier name is ambiguous; the candidates are printed to stderr. Typer also uses 2 for command-line usage errors, such as an unknown `--mode`. |
 | 3 | Dossier not found. |
-| 4 | A PBIP was produced but the validator reports errors (see `validation.txt` and `REPORT.md`). |
-| 5 | No usable PBIP: the agent produced none, or the agent run crashed or was aborted. `REPORT.md` is still rendered for diagnosis. |
+| 4 | A PBIP was produced but the validator reports errors (see `validation.txt` and `REPORT.md`), or the validator itself crashed (`Validation failed (<class name>)`). |
+| 5 | No usable PBIP: the agent produced none, the agent run crashed or was aborted, or an unexpected error happened after the run folder was created. `REPORT.md` is still rendered for diagnosis. |
 | 6 | LLM preflight failed (authentication, endpoint, or no tool calling). No data source was touched. |
 | 7 | MSTR login or lookup failed (for example network, credentials or project). |
 

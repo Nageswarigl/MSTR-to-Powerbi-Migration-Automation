@@ -3,17 +3,23 @@ name = "mstr2pbi"
 version = "0.1.0"
 description = "MicroStrategy to Power BI migrator"
 requires-python = ">=3.11"
+# The agent wiring relies on deepagents 0.7.x / LangGraph 1.x / LangChain 1.x APIs
+# (create_deep_agent, backends, HITL interrupts): pinned to the tested release lines.
 dependencies = [
-  "typer",
+  "typer>=0.12",
   "pydantic>=2",
   "pyyaml",
   "requests",
-  "langchain-openai",
-  "deepagents",
+  "httpx",
+  "langchain-core>=1.8,<2",
+  "langchain-openai>=1.8,<2",
+  "langgraph>=1.2,<2",
+  "deepagents>=0.7.43,<0.8",
   "snowflake-connector-python",
   "pymysql",
   "cryptography",
   "jsonschema",
+  "referencing",
 ]
 
 [project.scripts]

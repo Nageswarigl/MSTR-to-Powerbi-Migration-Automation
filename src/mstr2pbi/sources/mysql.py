@@ -30,7 +30,8 @@ class MysqlMetadata:
                 self._conn = pymysql.connect(
                     host=m.host, port=m.port, user=m.user,
                     password=m.password.get_secret_value(), database=m.database,
-                    connect_timeout=m.connect_timeout, autocommit=True)
+                    connect_timeout=m.connect_timeout, read_timeout=m.read_timeout,
+                    write_timeout=m.read_timeout, autocommit=True)
             except Exception as exc:
                 raise SourceError(f"MySQL connection failed ({type(exc).__name__})") from None
         return self._conn

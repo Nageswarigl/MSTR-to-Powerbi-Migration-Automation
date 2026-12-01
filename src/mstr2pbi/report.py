@@ -45,12 +45,13 @@ _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 
 # ---------------------------------------------------------------- text safety
 _SECRETS: list[str] = []   # explicit secret values for the current render (set by render_report)
-_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 _LINESEP = re.compile("[\u2028\u2029\x85]")
 
 
 def _strip_controls(text: str, keep_newlines: bool = False) -> str:
-    """Drop C0/DEL controls and bidi overrides; line separators become newline or space."""
+    """Drop C0/DEL controls, bidi overrides and zero-width characters (U+200B-U+200D,
+    U+2060, U+FEFF); line separators become newline or space."""
     text = _LINESEP.sub("\n" if keep_newlines else " ", text)
     if keep_newlines:
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n") \
@@ -258,6 +259,14 @@ def _table(headers: list[str], rows: list[list[Any]]) -> list[str]:
 def _flag_items(spec, maps, dossier) -> list[tuple[str, str]]:
     """(category, text) for every flagged thing, in deterministic order."""
     items: list[tuple[str, str]] = []
+    for p in (dossier.pages if dossier else []):
+        for v in p.visuals:
+            err = v.raw.get("fetch_error") if isinstance(v.raw, dict) else None
+            if err:
+                items.append(("MSTR fetch error",
+                              f"{p.name} / {v.name or v.key} (key {v.key}): the visualization "
+                              f"definition could not be fetched ({err}); its bindings are "
+                              "unknown - re-run the migration or rebuild it by hand"))
     if spec:
         items += [("Spec flag", f) for f in spec.flags]
         items += [("Compiler note", n) for n in pbir.report_notes(spec)]
@@ -453,7 +462,7 @@ def _assumptions(spec, maps, notes_text, secrets) -> list[str]:
 def _flagged(items, issues, secrets) -> list[str]:
     L = ["## Unmapped/flagged items", ""]
     if items:
-        order = ["Spec flag", "Compiler note", "Placeholder visual", "Flagged measure",
+        order = ["MSTR fetch error", "Spec flag", "Compiler note", "Placeholder visual", "Flagged measure",
                  "Mapping flag", "Unmapped MSTR object"]
         rows = [[c, _redact_text(t, secrets)] for c, t in
                 sorted(items, key=lambda it: order.index(it[0]))]
