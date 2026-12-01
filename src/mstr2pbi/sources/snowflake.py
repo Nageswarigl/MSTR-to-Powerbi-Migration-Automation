@@ -12,7 +12,7 @@ from typing import Any
 from mstr2pbi.config import Settings
 from mstr2pbi.sources._sql import (
     ColumnInfo, ColumnProfile, ObjectInfo, SourceError, assert_readonly, cap_limit,
-    null_rate, quote_identifier, split_identifier,
+    null_rate, check_part, parts_of, quote_identifier,
 )
 
 __all__ = ["SnowflakeMetadata", "ObjectInfo", "ColumnInfo", "ColumnProfile", "SourceError"]
@@ -78,20 +78,23 @@ class SnowflakeMetadata:
         schema = schema or self._settings.snowflake.schema_
         if schema is None:
             raise SourceError("schema is required")
-        split_identifier(schema, 1)
+        check_part(schema)
         rows, _ = self._run(
             "SELECT table_name, table_type FROM information_schema.tables "
             "WHERE table_schema = %s ORDER BY table_name", (schema,))
         return [ObjectInfo(r[0], "view" if "VIEW" in str(r[1]).upper() else "table")
                 for r in rows]
 
-    def _schema_and_table(self, name: str) -> tuple[str | None, str]:
-        parts = split_identifier(name, 2)
+    def _schema_and_table(self, name: "str | tuple[str, ...]") -> tuple[str | None, str]:
+        """``name`` is a table name (literal, may contain '.') or a (schema, table) tuple."""
+        parts = parts_of(name)
         if len(parts) == 2:
             return parts[0], parts[1]
+        if len(parts) > 2:
+            raise SourceError("expected a table name or (schema, table)")
         return self._settings.snowflake.schema_, parts[0]
 
-    def describe(self, name: str) -> list[ColumnInfo]:
+    def describe(self, name: "str | tuple[str, ...]") -> list[ColumnInfo]:
         schema, table = self._schema_and_table(name)
         sql = ("SELECT column_name, data_type, is_nullable FROM information_schema.columns "
                "WHERE table_name = %s")
@@ -102,18 +105,18 @@ class SnowflakeMetadata:
         rows, _ = self._run(sql + " ORDER BY ordinal_position", params)
         return [ColumnInfo(r[0], str(r[1]), str(r[2]).upper() == "YES") for r in rows]
 
-    def view_ddl(self, name: str) -> str:
-        quoted = quote_identifier(name, '"', 3)
+    def view_ddl(self, name: "str | tuple[str, ...]") -> str:
+        quoted = self._qualified(name)
         rows, _ = self._run("SELECT GET_DDL('VIEW', %s)", (quoted,))
         return str(rows[0][0]) if rows else ""
 
     def _qualified(self, name: str) -> str:
         schema, table = self._schema_and_table(name)
-        return quote_identifier(f"{schema}.{table}" if schema else table, '"', 2)
+        return quote_identifier((schema, table) if schema else (table,), '"')
 
-    def profile(self, name: str, column: str) -> ColumnProfile:
+    def profile(self, name: "str | tuple[str, ...]", column: str) -> ColumnProfile:
         table = self._qualified(name)
-        col = quote_identifier(column, '"', 1)
+        col = quote_identifier(column, '"')
         if not self._settings.sampling.profiles:
             return ColumnProfile(None, None, None, None)
         rows, _ = self._run(
@@ -122,7 +125,7 @@ class SnowflakeMetadata:
         d, mn, mx, total, nn = rows[0]
         return ColumnProfile(d, mn, mx, null_rate(total, nn))
 
-    def sample(self, name: str, limit: int) -> list[dict]:
+    def sample(self, name: "str | tuple[str, ...]", limit: int) -> list[dict]:
         table = self._qualified(name)
         n = cap_limit(limit, self._settings.sampling.sample_rows)
         if n == 0:

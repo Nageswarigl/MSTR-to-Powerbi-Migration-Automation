@@ -55,13 +55,13 @@ class MysqlMetadata:
         return [str(r[0]) for r in rows]
 
     def describe(self, table: str) -> list[ColumnInfo]:
-        rows, _ = self._run(f"DESCRIBE {quote_identifier(table, '`', 1)}")
+        rows, _ = self._run(f"DESCRIBE {quote_identifier(table, "`")}")
         # DESCRIBE columns: Field, Type, Null, Key, Default, Extra
         return [ColumnInfo(str(r[0]), str(r[1]), str(r[2]).upper() == "YES") for r in rows]
 
     def profile(self, table: str, column: str) -> ColumnProfile:
-        t = quote_identifier(table, "`", 1)
-        c = quote_identifier(column, "`", 1)
+        t = quote_identifier(table, "`")
+        c = quote_identifier(column, "`")
         if not self._settings.sampling.profiles:
             return ColumnProfile(None, None, None, None)
         rows, _ = self._run(
@@ -70,7 +70,7 @@ class MysqlMetadata:
         return ColumnProfile(d, mn, mx, null_rate(total, nn))
 
     def sample(self, table: str, limit: int) -> list[dict]:
-        t = quote_identifier(table, "`", 1)
+        t = quote_identifier(table, "`")
         n = cap_limit(limit, self._settings.sampling.sample_rows)
         if n == 0:
             return []

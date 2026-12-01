@@ -5,9 +5,10 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# Letters, digits, underscore, dollar, space, hyphen. Anything else (quotes, backticks,
-# semicolons, comments, control characters, ...) is rejected outright.
-_IDENT_RE = re.compile(r"^[^\W\d][\w$ \-]*$|^\d[\w$ \-]*$", re.UNICODE)
+# Only NUL and control characters are refused; every other character (spaces, quotes,
+# dots, ';', non-ASCII, ...) is legal and made inert by quoting with the quote doubled.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_QUOTED_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`")
 _READONLY_RE = re.compile(r"^\s*(SELECT|DESCRIBE|DESC|SHOW)\b", re.IGNORECASE)
 
 
@@ -41,28 +42,32 @@ class ColumnProfile:
     null_rate: float | None
 
 
-def split_identifier(name: str, max_parts: int = 3) -> list[str]:
-    """Validate a (possibly dotted) identifier and return its parts."""
-    if not isinstance(name, str) or not name:
-        raise UnsafeIdentifierError("identifier must be a non-empty string")
-    parts = name.split(".")
-    if len(parts) > max_parts:
-        raise UnsafeIdentifierError("identifier has too many dotted parts")
-    for p in parts:
-        if len(p) > 255 or not _IDENT_RE.match(p) or p != p.strip():
-            raise UnsafeIdentifierError("identifier contains disallowed characters")
-    return parts
+Name = "str | tuple[str, ...]"  # a single identifier, or (schema, table) parts
 
 
-def quote_identifier(name: str, quote: str, max_parts: int = 3) -> str:
-    """Validate then quote (quote char doubled defensively) each dotted part."""
-    return ".".join(f"{quote}{p.replace(quote, quote * 2)}{quote}"
-                    for p in split_identifier(name, max_parts))
+def check_part(name: str) -> str:
+    if not isinstance(name, str) or not name or len(name) > 255 or _CONTROL_RE.search(name):
+        raise UnsafeIdentifierError("identifier is empty, too long or has control characters")
+    return name
+
+
+def parts_of(name: "str | tuple[str, ...] | list[str]") -> tuple[str, ...]:
+    """A plain str is ONE identifier (a literal '.' is part of the name); qualified names
+    are passed as separate parts, e.g. ``("schema", "table")``."""
+    parts = (name,) if isinstance(name, str) else tuple(name)
+    if not 1 <= len(parts) <= 3:
+        raise UnsafeIdentifierError("qualified name must have 1-3 parts")
+    return tuple(check_part(p) for p in parts)
+
+
+def quote_identifier(name: "str | tuple[str, ...]", quote: str) -> str:
+    """Quote each part (quote char doubled); parts are joined with '.'."""
+    return ".".join(f"{quote}{p.replace(quote, quote * 2)}{quote}" for p in parts_of(name))
 
 
 def assert_readonly(sql: str) -> str:
-    if not _READONLY_RE.match(sql):
-        raise SourceError("refusing to run a non read-only statement")
+    if not _READONLY_RE.match(sql) or ";" in _QUOTED_RE.sub("", sql):
+        raise SourceError("refusing to run a non read-only or multi-statement query")
     return sql
 
 
