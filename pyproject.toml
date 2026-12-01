@@ -12,6 +12,7 @@ dependencies = [
   "deepagents",
   "snowflake-connector-python",
   "pymysql",
+  "cryptography",
   "jsonschema",
 ]
 
@@ -30,5 +31,5 @@ packages = ["src/mstr2pbi"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: hits the real MSTR dev server (opt-in: pytest -m live)"]
+markers = ["live: hits real MSTR/Snowflake/MySQL systems (opt-in: pytest -m live)"]
 addopts = "-m 'not live'"
