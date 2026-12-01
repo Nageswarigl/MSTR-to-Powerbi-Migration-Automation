@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Literal
@@ -31,6 +31,11 @@ PLACEHOLDER_ANNOTATION = "MSTR2PBI_Placeholder"
 NEEDS_REVIEW_ANNOTATION = "MSTR2PBI_NeedsReview"
 _JSON_SUFFIXES = {".json", ".pbir", ".pbism", ".pbip"}
 _MAX_SCHEMA_ERRORS = 10
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_FILES = 5000
+# files the compiler always writes: a missing $schema is an error for these
+_SCHEMA_REQUIRED_NAMES = {"definition.pbir", "definition.pbism", ".platform", "report.json",
+                          "version.json", "pages.json", "page.json", "visual.json"}
 
 
 @dataclass(frozen=True, order=True)
@@ -96,6 +101,8 @@ _OBJECT_KEYWORDS = _TOP_KEYWORDS | {
     "perspectiveHierarchy", "excludedArtifact", "changedProperty"}
 _PARENT_OF = {"column": {"table"}, "measure": {"table"}, "partition": {"table"},
               "hierarchy": {"table"}, "level": {"hierarchy"}}
+_NAMELESS = {"database", "model", "createOrReplace", "linguisticMetadata", "refreshPolicy",
+             "calculationGroup"}
 _REF_KINDS = {"table", "role", "culture", "perspective", "expression", "dataSource", "queryGroup"}
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -168,6 +175,7 @@ class _Symbols:
     relationships: list[tuple[str, int, str | None, str | None]]
     refs: list[tuple[str, int, str]]
     warnings: list[Issue]
+    measure_names: dict[str, str] = field(default_factory=dict)
 
 
 def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
@@ -221,6 +229,7 @@ def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
         node_kind, node_name = "<property>", kw
         try:
             if kw in _OBJECT_KEYWORDS and (depth > 0 or kw in _TOP_KEYWORDS) and \
+                    not (kw == "expression" and depth > 0) and \
                     (rest[:1] in (" ", "\t", "") ):
                 if depth == 0 and kw not in _TOP_KEYWORDS:
                     raise _Err(f"unknown top-level keyword {kw!r}")
@@ -234,11 +243,10 @@ def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
                     node_name = name
                     if sub.group(0) == "table":
                         sym.refs.append((rel, lineno, name))
-                elif kw in ("database", "model", "createOrReplace", "linguisticMetadata",
-                            "refreshPolicy") and (not r or r[0] in "=:"):
+                elif kw in _NAMELESS and (not r or r[0] in "=:"):
                     name, after = kw, r
                 elif not r:
-                    if kw in ("database", "model", "linguisticMetadata", "refreshPolicy"):
+                    if kw in _NAMELESS:
                         name, after = kw, ""
                     else:
                         raise _Err(f"{kw} requires a name")
@@ -258,11 +266,31 @@ def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
                 if kw == "table" and depth == 0:
                     cur_table = {"name": name, "columns": {}, "measures": {}, "file": rel,
                                  "line": lineno, "hier": {}}
-                    sym.tables.setdefault(name.casefold(), cur_table)
+                    if name.casefold() in sym.tables:
+                        first = sym.tables[name.casefold()]
+                        err(lineno, f"duplicate table {name!r} (also declared in "
+                                    f"{first['file']} line {first['line']})")
+                    else:
+                        sym.tables[name.casefold()] = cur_table
                 elif kw == "column" and cur_table is not None:
-                    cur_table["columns"][name.casefold()] = name
+                    key = name.casefold()
+                    if key in cur_table["columns"]:
+                        err(lineno, f"duplicate column {name!r} in table {cur_table['name']!r}")
+                    elif key in cur_table["measures"]:
+                        err(lineno, f"column {name!r} has the same name as a measure in "
+                                    f"table {cur_table['name']!r}")
+                    cur_table["columns"].setdefault(key, name)
                 elif kw == "measure" and cur_table is not None:
-                    cur_table["measures"][name.casefold()] = name
+                    key = name.casefold()
+                    if key in cur_table["columns"]:
+                        err(lineno, f"measure {name!r} has the same name as a column in "
+                                    f"table {cur_table['name']!r}")
+                    if key in sym.measure_names:
+                        err(lineno, f"duplicate measure {name!r} (also in table "
+                                    f"{sym.measure_names[key]!r})")
+                    else:
+                        sym.measure_names[key] = cur_table["name"]
+                    cur_table["measures"].setdefault(key, name)
                 elif kw == "hierarchy" and cur_table is not None:
                     cur_table["hier"][name.casefold()] = name
                 elif kw == "relationship" and depth == 0:
@@ -313,7 +341,8 @@ def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
                     err(lineno, "unclosed ``` expression fence")
             elif not expr_rest:
                 seen = False
-                prefix = "\t" * (depth + 1)
+                # object bodies sit two tabs deeper (one-tab children are properties/annotations)
+                prefix = "\t" * (depth + (2 if node_kind in _OBJECT_KEYWORDS else 1))
                 while i < n and (not lines[i].strip() or lines[i].startswith(prefix)):
                     seen = seen or bool(lines[i].strip())
                     i += 1
@@ -327,10 +356,12 @@ def _parse_tmdl(text: str, rel: str, sym: _Symbols) -> list[Issue]:
 class _Run:
     def __init__(self, pbip: Path) -> None:
         self.pbip = pbip
-        self.root = pbip.parent
+        self.root = Path(os.path.abspath(pbip.parent))
+        self.root_real = Path(os.path.realpath(self.root))
         self.issues: list[Issue] = []
         self.docs: dict[Path, Any] = {}
         self.sym = _Symbols({}, [], [], [])
+        self.report_files: list[Path] = []
 
     def rel(self, p: Path) -> str:
         return Path(os.path.relpath(p, self.root)).as_posix()
@@ -338,22 +369,85 @@ class _Run:
     def add(self, sev: Literal["error", "warning"], p: Path | str, msg: str) -> None:
         self.issues.append(Issue(sev, p if isinstance(p, str) else self.rel(p), msg))
 
+    # -- confinement: nothing outside the .pbip's parent directory is ever read
+    def inside(self, p: Path) -> bool:
+        return Path(os.path.realpath(p)).is_relative_to(self.root_real)
+
+    def readable(self, p: Path) -> bool:
+        """True if ``p`` may be read; otherwise an error Issue has been added."""
+        try:
+            if not self.inside(p):
+                self.add("error", p, "path escapes the PBIP root (symlink or reference outside "
+                                     "the project folder); not read")
+                return False
+            if p.stat().st_size > MAX_FILE_BYTES:
+                self.add("error", p, f"file too large (over {MAX_FILE_BYTES // (1024 * 1024)} MB); "
+                                     "not read")
+                return False
+        except FileNotFoundError:
+            self.add("error", p, "file is missing")
+            return False
+        except OSError as e:
+            self.add("error", p, f"cannot read file: {_short(e)}")
+            return False
+        return True
+
+    def read_text(self, p: Path) -> str | None:
+        if not self.readable(p):
+            return None
+        try:
+            return p.read_bytes().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            self.add("error", p, "file is not valid UTF-8")
+        except OSError as e:
+            self.add("error", p, f"cannot read file: {_short(e)}")
+        return None
+
     def load_json(self, p: Path) -> Any | None:
         if p in self.docs:
             return self.docs[p]
         doc = None
-        try:
-            doc = json.loads(p.read_bytes().decode("utf-8-sig"))
-        except FileNotFoundError:
-            self.add("error", p, "file is missing")
-        except UnicodeDecodeError:
-            self.add("error", p, "file is not valid UTF-8")
-        except (json.JSONDecodeError, RecursionError) as e:
-            self.add("error", p, f"invalid JSON: {_short(e)}")
-        except OSError as e:
-            self.add("error", p, f"cannot read file: {_short(e)}")
+        text = self.read_text(p)
+        if text is not None:
+            try:
+                doc = json.loads(text)
+            except (json.JSONDecodeError, RecursionError) as e:
+                self.add("error", p, f"invalid JSON: {_short(e)}")
         self.docs[p] = doc
         return doc
+
+    def walk(self, d: Path) -> list[Path]:
+        """Files under ``d`` (directories are not followed through symlinks), capped."""
+        out: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(d, followlinks=False):
+            dirnames.sort()
+            for name in sorted(filenames):
+                out.append(Path(dirpath) / name)
+                if len(out) > MAX_FILES:
+                    self.add("error", d, f"too many files (over {MAX_FILES}); validation aborted")
+                    return out[:MAX_FILES]
+        return out
+
+    def subdirs(self, d: Path) -> list[Path]:
+        out = []
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            return out
+        for e in entries:
+            if e.is_dir():
+                if e.is_symlink() and not self.inside(e):
+                    self.add("error", e, "path escapes the PBIP root (symlinked folder); not read")
+                    continue
+                out.append(e)
+        return out
+
+    def resolve_ref(self, base: Path, ref: str, owner: Path, what: str) -> Path | None:
+        target = Path(os.path.normpath(base / ref))
+        if not self.inside(target):
+            self.add("error", owner, f"{what} {_short(ref, 80)!r}: path escapes the PBIP root; not read")
+            return None
+        return target
 
     # -- structure
     def run(self) -> None:
@@ -375,19 +469,22 @@ class _Run:
             if rp is None:
                 self.add("error", pbip, "no artifacts[].report.path reference")
             else:
-                report_dir = self.root / rp
-                if not report_dir.is_dir():
+                report_dir = self.resolve_ref(self.root, rp, pbip, "report path")
+                if report_dir is not None and not report_dir.is_dir():
                     self.add("error", pbip, f"referenced report folder {rp!r} does not exist")
                     report_dir = None
         elif doc is not None:
             self.add("error", pbip, "PBIP root must be a JSON object")
         if report_dir is not None:
             model_dir = self.find_model(report_dir)
-        dirs = [d for d in (report_dir, model_dir) if d is not None]
         files = [pbip]
-        for d in dirs:
-            files += sorted(p for p in d.rglob("*") if p.is_file() and not p.is_symlink()
-                            and (p.suffix in _JSON_SUFFIXES or p.name == ".platform"))
+        for d in (report_dir, model_dir):
+            if d is not None:
+                found = [p for p in self.walk(d)
+                         if p.suffix in _JSON_SUFFIXES or p.name == ".platform"]
+                if d is report_dir:
+                    self.report_files = [p for p in found if p.suffix == ".json"]
+                files += found
         for p in files:
             self.schema_check(p)
         if model_dir is not None:
@@ -406,7 +503,9 @@ class _Run:
         path = by_path.get("path") if isinstance(by_path, dict) else None
         if not isinstance(path, str):
             return None  # byConnection or missing: nothing to resolve (schema check reports it)
-        model = Path(os.path.normpath(report_dir / path))
+        model = self.resolve_ref(report_dir, path, pbir, "datasetReference byPath")
+        if model is None:
+            return None
         if not model.is_dir():
             self.add("error", pbir, f"datasetReference byPath {path!r} does not resolve to a folder")
             return None
@@ -416,16 +515,28 @@ class _Run:
 
     def schema_check(self, p: Path) -> None:
         doc = self.load_json(p)
-        if not isinstance(doc, dict) or "$schema" not in doc:
+        required = p.name in _SCHEMA_REQUIRED_NAMES or p.suffix == ".pbip"
+        if not isinstance(doc, dict):
+            if doc is not None and required:
+                self.add("error", p, "root must be a JSON object")
+            return
+        if "$schema" not in doc:
+            if required:
+                self.add("error", p, "missing $schema")
             return
         url = doc["$schema"]
+        if not isinstance(url, str):
+            self.add("error", p, "$schema must be a string")
+            return
         try:
-            v = _validator(url) if isinstance(url, str) else None
+            v = _validator(url)
         except Exception as e:  # corrupt vendored schema must not crash validation
             self.add("warning", p, f"schema could not be loaded: {_short(e)}")
             return
         if v is None:
-            self.add("warning", p, f"$schema {_short(url, 80)!r} is not a vendored schema; not validated")
+            sev = "error" if url.startswith("https://developer.microsoft.com/") else "warning"
+            self.add(sev, p, f"$schema {_short(url, 80)!r} is not a vendored schema version; "
+                             "not validated")
             return
         try:
             errs = sorted(v.iter_errors(doc), key=lambda e: (list(map(str, e.absolute_path)), e.message))
@@ -443,18 +554,11 @@ class _Run:
         definition = model_dir / "definition"
         if not (definition / "model.tmdl").is_file():
             self.add("error", definition / "model.tmdl", "file is missing")
-        for p in sorted(model_dir.rglob("*.tmdl")):
-            if p.is_symlink() or not p.is_file():
+        for p in sorted(q for q in self.walk(model_dir) if q.suffix == ".tmdl"):
+            text = self.read_text(p)
+            if text is None:
                 continue
-            try:
-                text = p.read_bytes().decode("utf-8")
-            except UnicodeDecodeError:
-                self.add("error", p, "file is not valid UTF-8")
-                continue
-            except OSError as e:
-                self.add("error", p, f"cannot read file: {_short(e)}")
-                continue
-            self.issues += _parse_tmdl(text.lstrip("﻿"), self.rel(p), self.sym)
+            self.issues += _parse_tmdl(text, self.rel(p), self.sym)
         self.issues += self.sym.warnings
         for t in self.sym.tables.values():
             if not t["columns"]:
@@ -464,6 +568,7 @@ class _Run:
                 self.add("error", rel, f"line {line}: ref table {name!r} has no table definition")
 
     def check_relationships(self) -> None:
+        seen: dict[tuple, tuple[str, int]] = {}
         for rel, line, frm, to in self.sym.relationships:
             for side, ref in (("fromColumn", frm), ("toColumn", to)):
                 if ref is None:
@@ -475,6 +580,14 @@ class _Run:
                 elif ref[1].casefold() not in t["columns"]:
                     self.add("error", rel, f"line {line}: {side} references missing column "
                                            f"{ref[0]!r}[{ref[1]!r}]")
+            if frm and to:
+                key = tuple(x.casefold() for x in (*frm, *to))
+                if key in seen:
+                    self.add("error", rel, f"line {line}: duplicate relationship {frm[0]!r}[{frm[1]!r}]"
+                                           f" -> {to[0]!r}[{to[1]!r}] (also at {seen[key][0]} "
+                                           f"line {seen[key][1]})")
+                else:
+                    seen[key] = (rel, line)
 
     # -- report
     def check_report(self, report_dir: Path) -> None:
@@ -487,72 +600,97 @@ class _Run:
                 for name in order:
                     if isinstance(name, str) and not (pages_dir / name).is_dir():
                         self.add("error", pages_json, f"pageOrder entry {name!r} has no page folder")
-        if not pages_dir.is_dir():
-            return
-        for page in sorted(d for d in pages_dir.iterdir() if d.is_dir()):
-            visuals = sorted((page / "visuals").glob("*/visual.json")) \
-                if (page / "visuals").is_dir() else []
-            if not visuals:
-                label = page.name
-                pdoc = self.load_json(page / "page.json") if (page / "page.json").is_file() else None
-                if isinstance(pdoc, dict) and isinstance(pdoc.get("displayName"), str):
-                    label = pdoc["displayName"]
-                self.add("warning", page / "page.json", f"page {label!r} has no visuals")
-            for v in visuals:
-                self.check_visual(v)
+        if pages_dir.is_dir():
+            for page in self.subdirs(pages_dir):
+                vdir = page / "visuals"
+                visuals = [v / "visual.json" for v in self.subdirs(vdir)
+                           if (v / "visual.json").exists() or (v / "visual.json").is_symlink()] \
+                    if vdir.is_dir() else []
+                if not visuals:
+                    label = page.name
+                    pj = page / "page.json"
+                    pdoc = self.load_json(pj) if pj.is_file() else None
+                    if isinstance(pdoc, dict) and isinstance(pdoc.get("displayName"), str):
+                        label = pdoc["displayName"]
+                    self.add("warning", pj, f"page {label!r} has no visuals")
+                names: dict[str, Path] = {}
+                for v in visuals:
+                    d = self.load_json(v)
+                    if isinstance(d, dict) and isinstance(d.get("name"), str):
+                        nm = d["name"]
+                        if nm in names:
+                            self.add("error", v, f"duplicate visual name {nm!r} on page "
+                                                 f"{page.name!r} (also {self.rel(names[nm])})")
+                        else:
+                            names[nm] = v
+                    self.check_placeholder(v)
+        for p in self.report_files:
+            doc = self.docs.get(p)
+            if doc is not None:
+                self.check_bindings(p, doc)
 
-    def check_visual(self, path: Path) -> None:
+    def check_placeholder(self, path: Path) -> None:
         doc = self.load_json(path)
-        if not isinstance(doc, dict):
-            return
-        anns = doc.get("annotations")
+        anns = doc.get("annotations") if isinstance(doc, dict) else None
         if isinstance(anns, list):
             for a in anns:
                 if isinstance(a, dict) and a.get("name") == PLACEHOLDER_ANNOTATION:
                     self.add("warning", path, "placeholder visual "
                              f"({_short(a.get('value', ''), 60)}) needs manual build")
-        query = doc.get("visual", {}).get("query") if isinstance(doc.get("visual"), dict) else None
-        if query is None:
-            return
+
+    def check_bindings(self, path: Path, doc: Any) -> None:
         seen: set[tuple[str, str, str]] = set()
-        for kind, entity, prop in _iter_fields(query):
+        for kind, entity, prop, where in _iter_fields(doc, ""):
             if (kind, entity, prop) in seen:
                 continue
             seen.add((kind, entity, prop))
             t = self.sym.tables.get(entity.casefold())
             if t is None:
-                self.add("error", path, f"binding references missing table {entity!r} "
+                self.add("error", path, f"binding at {where} references missing table {entity!r} "
                                         f"({kind.lower()} {prop!r})")
                 continue
-            mine, other = (t["columns"], t["measures"]) if kind == "Column" \
-                else (t["measures"], t["columns"])
-            if prop.casefold() in mine:
+            if t["name"] != entity:
+                self.add("warning", path, f"binding at {where}: table name differs only in case: "
+                                          f"{entity!r} vs {t['name']!r}")
+            key = prop.casefold()
+            pools = {"Column": ("columns", "measures"), "Measure": ("measures", "columns"),
+                     "Hierarchy": ("hier", None)}[kind]
+            mine = t[pools[0]]
+            if key in mine:
+                if mine[key] != prop:
+                    self.add("warning", path, f"binding at {where}: {kind.lower()} name differs "
+                                              f"only in case: {prop!r} vs {mine[key]!r}")
                 continue
-            hint = f" (it is a {'measure' if kind == 'Column' else 'column'})" \
-                if prop.casefold() in other else ""
-            self.add("error", path, f"binding references missing {kind.lower()} "
-                                    f"{entity!r}[{prop!r}]{hint}")
+            other = t[pools[1]] if pools[1] else {}
+            hint = f" (it is a {'measure' if kind == 'Column' else 'column'})" if key in other else ""
+            # auto date hierarchies are not in TMDL, so a missing hierarchy is only a warning
+            self.add("warning" if kind == "Hierarchy" else "error", path,
+                     f"binding at {where} references missing {kind.lower()} {entity!r}[{prop!r}]{hint}")
 
 
-def _iter_fields(node: Any, depth: int = 0) -> Iterable[tuple[str, str, str]]:
-    """Yield (Column|Measure, entity, property) for every field reference under ``node``."""
-    if depth > 60:
+def _source_entity(expr: Any) -> str | None:
+    src = expr.get("SourceRef") if isinstance(expr, dict) else None
+    ent = src.get("Entity") if isinstance(src, dict) else None
+    return ent if isinstance(ent, str) else None
+
+
+def _iter_fields(node: Any, where: str, depth: int = 0) -> Iterable[tuple[str, str, str, str]]:
+    """Yield (Column|Measure|Hierarchy, entity, property, pointer) for every field node."""
+    if depth > 80:
         return
     if isinstance(node, dict):
-        for kind in ("Column", "Measure"):
+        for kind in ("Column", "Measure", "Hierarchy"):
             ref = node.get(kind)
             if isinstance(ref, dict):
-                expr = ref.get("Expression")
-                src = expr.get("SourceRef") if isinstance(expr, dict) else None
-                ent = src.get("Entity") if isinstance(src, dict) else None
-                prop = ref.get("Property")
-                if isinstance(ent, str) and isinstance(prop, str):
-                    yield kind, ent, prop
-        for v in node.values():
-            yield from _iter_fields(v, depth + 1)
+                ent = _source_entity(ref.get("Expression"))
+                prop = ref.get("Hierarchy" if kind == "Hierarchy" else "Property")
+                if ent is not None and isinstance(prop, str):
+                    yield kind, ent, prop, f"{where}/{kind}" if where else kind
+        for k, v in node.items():
+            yield from _iter_fields(v, f"{where}/{k}", depth + 1)
     elif isinstance(node, list):
-        for v in node:
-            yield from _iter_fields(v, depth + 1)
+        for i, v in enumerate(node):
+            yield from _iter_fields(v, f"{where}/{i}", depth + 1)
 
 
 def validate_pbip(pbip_path: Path) -> list[Issue]:

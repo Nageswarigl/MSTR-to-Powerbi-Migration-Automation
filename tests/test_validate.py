@@ -138,7 +138,6 @@ def test_tmdl_unknown_keyword_and_unquoted_name(tmp_path):
 def test_tmdl_unclosed_quote_is_error(tmp_path):
     pbip = build(tmp_path)
     t = table_file(pbip, "Brien")
-    rewrite(t, lambda s: re.sub(r"(column 'Région|column 'CustomerID')", lambda m: m.group(0), s))
     rewrite(t, lambda s: s.replace("table 'O''Brien Sales [EU]'", "table 'O''Brien Sales [EU]", 1))
     assert any("unbalanced quote" in i.message for i in errors(validate_pbip(pbip)))
 
@@ -190,9 +189,6 @@ def test_warnings_placeholder_empty_page_no_columns_needs_review(tmp_path):
                                                                    placeholder=True)]),
              PageSpec(key="p2", name="Blank", visuals=[])]
     pbip = build(tmp_path, pages=pages)
-    t = table_file(pbip, "Brien")
-    msrs = [m.name for m in make_spec(pages).measures]
-    assert msrs
     issues = validate_pbip(pbip)
     assert errors(issues) == [], format_issues(issues)
     warns = [i.message for i in issues if i.severity == "warning"]
@@ -202,7 +198,6 @@ def test_warnings_placeholder_empty_page_no_columns_needs_review(tmp_path):
     rewrite(table_file(pbip, "Brien"), lambda s: re.sub(r"\tcolumn [^\n]*\n(\t\t[^\n]*\n)+", "", s))
     warns = [i.message for i in validate_pbip(pbip) if i.severity == "warning"]
     assert any("has no columns" in w for w in warns)
-    assert t.exists()
 
 
 def test_needs_review_measure_warns(tmp_path):
@@ -247,3 +242,191 @@ def test_issue_hashable_and_format():
     text = format_issues([i, Issue("warning", "c", "meh")])
     assert text.splitlines() == ["ERROR a/b.json: boom", "WARNING c: meh", "1 error(s), 1 warning(s)"]
     assert format_issues([]) == "No issues found."
+
+
+# ---------------------------------------------------------------- fix round 1
+def set_pbir_path(pbip: Path, path: str) -> Path:
+    p = first(pbip, "*.Report/definition.pbir")
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["datasetReference"]["byPath"]["path"] = path
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    return p
+
+
+def test_out_of_root_bypath_relative_and_absolute(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "definition").mkdir(parents=True)
+    (outside / "definition.pbism").write_text("{}", encoding="utf-8")
+    (outside / "definition" / "secret.tmdl").write_text("table SECRET_TOKEN_XYZ\n", encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    pbip = build(proj)
+    for path in ("../outside", str(outside)):
+        set_pbir_path(pbip, path)
+        issues = validate_pbip(pbip)
+        assert any("escapes the PBIP root" in i.message and i.path.endswith("definition.pbir")
+                   for i in errors(issues))
+        assert "SECRET_TOKEN_XYZ" not in format_issues(issues)
+
+
+def test_out_of_root_report_path(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    pbip = build(proj)
+    for path in ("/", "../../x", "../" + "proj.Report"):
+        doc = json.loads(pbip.read_text(encoding="utf-8"))
+        doc["artifacts"] = [{"report": {"path": path}}]
+        pbip.write_text(json.dumps(doc), encoding="utf-8")
+        assert any("escapes the PBIP root" in i.message for i in errors(validate_pbip(pbip)))
+
+
+def test_symlink_escaping_root_is_error_and_not_read(tmp_path):
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"$schema": "https://example.com/SECRET_VALUE"}', encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    pbip = build(proj)
+    v = visual_files(pbip)[0]
+    v.unlink()
+    v.symlink_to(secret)
+    issues = validate_pbip(pbip)
+    rel = v.relative_to(pbip.parent).as_posix()
+    assert any(i.path == rel and "escapes the PBIP root" in i.message for i in errors(issues))
+    assert "SECRET_VALUE" not in format_issues(issues)
+
+
+def test_oversized_file_not_read(tmp_path, monkeypatch):
+    import mstr2pbi.validate as val
+    pbip = build(tmp_path)
+    monkeypatch.setattr(val, "MAX_FILE_BYTES", 100)
+    errs = errors(validate_pbip(pbip))
+    assert any("file too large" in i.message for i in errs)
+
+
+def test_too_many_files(tmp_path, monkeypatch):
+    import mstr2pbi.validate as val
+    pbip = build(tmp_path)
+    monkeypatch.setattr(val, "MAX_FILES", 3)
+    assert any("too many files" in i.message for i in errors(validate_pbip(pbip)))
+
+
+@pytest.mark.parametrize("glob", [
+    "*.pbip", "*.Report/definition.pbir", "*.SemanticModel/definition.pbism",
+    "*.Report/.platform", "*.SemanticModel/.platform", "*.Report/definition/report.json",
+    "*.Report/definition/version.json", "*.Report/definition/pages/pages.json",
+    "*.Report/definition/pages/*/page.json", "*.Report/definition/pages/*/visuals/*/visual.json"])
+def test_missing_schema_is_error(tmp_path, glob):
+    pbip = build(tmp_path)
+    p = sorted(pbip.parent.glob(glob))[0]
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    del doc["$schema"]
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    rel = p.relative_to(pbip.parent).as_posix()
+    assert any(i.path == rel and i.message == "missing $schema" for i in errors(validate_pbip(pbip)))
+
+
+def test_unvendored_microsoft_schema_version_is_error_other_host_warning(tmp_path):
+    pbip = build(tmp_path)
+    v = visual_files(pbip)[0]
+    doc = json.loads(v.read_text(encoding="utf-8"))
+    doc["$schema"] = doc["$schema"].replace("/2.9.0/", "/9.9.9/")
+    v.write_text(json.dumps(doc), encoding="utf-8")
+    rel = v.relative_to(pbip.parent).as_posix()
+    assert any(i.path == rel and "not a vendored schema" in i.message for i in errors(validate_pbip(pbip)))
+    doc["$schema"] = "https://example.com/x.json"
+    v.write_text(json.dumps(doc), encoding="utf-8")
+    issues = validate_pbip(pbip)
+    assert any(i.path == rel and i.severity == "warning" and "not a vendored" in i.message for i in issues)
+    assert not any(i.path == rel for i in errors(issues))
+
+
+def test_duplicate_table_column_measure_errors(tmp_path):
+    pbip = build(tmp_path)
+    model_dir = first(pbip, "*.SemanticModel/definition")
+    t = table_file(pbip, "Brien")
+    text = t.read_text(encoding="utf-8")
+    # duplicate column, column named like a measure, duplicate measure
+    t.write_text(text.replace("\tpartition", "\tcolumn Amount\n\t\tdataType: double\n\n"
+                              "\tcolumn Total\n\t\tdataType: double\n\n\tmeasure Total = 1\n\n\tpartition", 1),
+                 encoding="utf-8")
+    msgs = [i.message for i in errors(validate_pbip(pbip))]
+    assert any("duplicate column 'Amount'" in m for m in msgs)
+    assert any("'Total' has the same name as a measure" in m or "measure 'Total' has the same name" in m
+               for m in msgs)
+    assert any("duplicate measure 'Total'" in m for m in msgs)
+    # duplicate table (case-insensitive) in another file
+    (model_dir / "tables" / "dup.tmdl").write_text("table o'x\n\tcolumn A\n", encoding="utf-8")
+    (model_dir / "tables" / "dup2.tmdl").write_text("table 'O''BRIEN sales [eu]'\n\tcolumn A\n",
+                                                    encoding="utf-8")
+    assert any("duplicate table" in i.message for i in errors(validate_pbip(pbip)))
+
+
+def test_duplicate_relationship_and_visual_name(tmp_path):
+    pbip = build(tmp_path)
+    rel = first(pbip, "*.SemanticModel/definition/relationships.tmdl")
+    text = rel.read_text(encoding="utf-8")
+    rel.write_text(text + "\n" + text.replace("relationship ", "relationship x-", 1), encoding="utf-8")
+    assert any("duplicate relationship" in i.message for i in errors(validate_pbip(pbip)))
+    vs = visual_files(pbip)
+    d = json.loads(vs[1].read_text(encoding="utf-8"))
+    d["name"] = json.loads(vs[0].read_text(encoding="utf-8"))["name"]
+    vs[1].write_text(json.dumps(d), encoding="utf-8")
+    assert any("duplicate visual name" in i.message for i in errors(validate_pbip(pbip)))
+
+
+def _field(entity, prop, kind="Column"):
+    return {kind: {"Expression": {"SourceRef": {"Entity": entity}}, "Property": prop}}
+
+
+def test_bindings_outside_query_are_checked(tmp_path):
+    pbip = build(tmp_path)
+    v = visual_files(pbip)[0]
+    doc = json.loads(v.read_text(encoding="utf-8"))
+    doc["visual"].setdefault("objects", {})["dataPoint"] = [
+        {"properties": {"fill": {"solid": {"color": {"expr": {"Aggregation": {
+            "Expression": _field(FACT, "NoSuchCol"), "Function": 0}}}}}}}]
+    doc["filterConfig"] = {"filters": [{"name": "f1", "field": _field(FACT, "FilterGhost"),
+                                        "type": "Categorical"}]}
+    v.write_text(json.dumps(doc), encoding="utf-8")
+    page = sorted(pbip.parent.glob("*.Report/definition/pages/*/page.json"))[0]
+    pdoc = json.loads(page.read_text(encoding="utf-8"))
+    pdoc["filterConfig"] = {"filters": [{"name": "f2", "field": _field(DIM, "PageGhost"),
+                                         "type": "Categorical"}]}
+    page.write_text(json.dumps(pdoc), encoding="utf-8")
+    issues = errors(validate_pbip(pbip))
+    vrel = v.relative_to(pbip.parent).as_posix()
+    assert any(i.path == vrel and "NoSuchCol" in i.message and "objects" in i.message for i in issues)
+    assert any(i.path == vrel and "FilterGhost" in i.message and "filterConfig" in i.message for i in issues)
+    assert any(i.path == page.relative_to(pbip.parent).as_posix() and "PageGhost" in i.message
+               for i in issues)
+
+
+def test_case_only_mismatch_is_warning(tmp_path):
+    pbip = build(tmp_path)
+    v = visual_files(pbip)[0]
+    rewrite(v, lambda t: t.replace('"Total"', '"TOTAL"'))
+    issues = validate_pbip(pbip)
+    assert errors(issues) == [], format_issues(issues)
+    assert any(i.severity == "warning" and "differs only in case: 'TOTAL' vs 'Total'" in i.message
+               for i in issues)
+
+
+def test_multiline_measure_does_not_swallow_annotation(tmp_path):
+    from mstr2pbi.models import MeasureSpec
+    ms = [*make_spec([]).measures,
+          MeasureSpec(name="Flag", table=FACT, dax="VAR x = 1\nRETURN\n    x", flagged=True)]
+    pbip = build(tmp_path, measures=ms)
+    issues = validate_pbip(pbip)
+    assert errors(issues) == [], format_issues(issues)
+    assert any("needs-review" in i.message and "'Flag'" in i.message for i in issues)
+
+
+def test_calculation_group_and_nested_expression_property(tmp_path):
+    pbip = build(tmp_path)
+    model_dir = first(pbip, "*.SemanticModel/definition")
+    (model_dir / "tables" / "calc.tmdl").write_text(
+        "table Calc\n\tcalculationGroup\n\t\tcalculationItem Current = SELECTEDMEASURE()\n"
+        "\t\tcalculationItem Prior\n\t\t\texpression =\n\t\t\t\t\tCALCULATE(\n\t\t\t\t\t\tSELECTEDMEASURE())\n"
+        "\t\t\tordinal: 1\n\n\tcolumn Name\n\t\tdataType: string\n", encoding="utf-8")
+    issues = validate_pbip(pbip)
+    assert errors(issues) == [], format_issues(issues)
