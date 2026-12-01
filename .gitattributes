@@ -1,2 +1,3 @@
 # golden files are compared byte-for-byte (LF, UTF-8)
 tests/golden/** -text
+src/mstr2pbi/schemas/** -text
