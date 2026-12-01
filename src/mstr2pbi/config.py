@@ -1,0 +1,108 @@
+"""Settings loader: YAML config + *_creds.json files + env overrides."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, SecretStr
+
+
+class MstrSettings(BaseModel):
+    url: str
+    username: str
+    password: SecretStr
+
+
+class SnowflakeSettings(BaseModel):
+    account: str
+    user: str
+    role: str | None = None
+    warehouse: str | None = None
+    database: str | None = None
+    schema_: str | None = Field(default=None, alias="schema")
+    private_key: SecretStr
+    passphrase: SecretStr | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class MysqlSettings(BaseModel):
+    host: str
+    port: int = 3306
+    database: str
+    user: str
+    password: SecretStr
+
+
+class LlmSettings(BaseModel):
+    platform_url: str | None = None
+    realm: str = "digitalai"
+    scopes: tuple[str, ...] = ("openid", "dai-svc")
+    llm_service_url: str | None = None
+    account_id: str | None = None
+    app_name: str | None = None
+    model_name: str = "anthropic.claude-sonnet-4-6"
+    temperature: float = 0
+    max_completion_tokens: int = 8096
+    timeout_seconds: int = 120
+    max_retries: int = 3
+    platform_login_secret: SecretStr | None = None
+
+
+class SamplingSettings(BaseModel):
+    profiles: bool = True
+    sample_rows: int = 0
+
+
+def _mask(value: Any) -> Any:
+    if isinstance(value, SecretStr):
+        return "***"
+    if isinstance(value, dict):
+        return {k: _mask(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask(v) for v in value]
+    return value
+
+
+class Settings(BaseModel):
+    mstr: MstrSettings
+    snowflake: SnowflakeSettings
+    mysql: MysqlSettings
+    llm: LlmSettings = LlmSettings()
+    sampling: SamplingSettings = SamplingSettings()
+
+    def safe_dump(self) -> dict:
+        """Dump with every SecretStr replaced by '***' (None stays None)."""
+        raw = {k: dict(getattr(self, k)) for k in type(self).model_fields}
+        return _mask(raw)
+
+
+_CREDS_SECTIONS = ("mstr", "snowflake", "mysql")
+
+
+def _read_creds(creds_dir: Path, section: str) -> dict:
+    path = creds_dir / f"{section}_creds.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Credentials file not found: {path}")
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        # do not echo file contents
+        raise ValueError(f"Credentials file {path} is not valid JSON (line {exc.lineno})") from None
+
+
+def load_settings(config_path: Path, creds_dir: Path | None = None) -> Settings:
+    config_path = Path(config_path)
+    data: dict[str, Any] = yaml.safe_load(config_path.read_text()) or {}
+    creds_dir = Path(creds_dir) if creds_dir else config_path.resolve().parent
+    for section in _CREDS_SECTIONS:
+        merged = _read_creds(creds_dir, section)
+        merged.update(data.get(section) or {})  # yaml may override
+        data[section] = merged
+    env_secret = os.environ.get("PLATFORM_LOGIN_SECRET")
+    if env_secret:
+        data.setdefault("llm", {})["platform_login_secret"] = env_secret
+    return Settings.model_validate(data)

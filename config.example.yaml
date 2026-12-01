@@ -1,0 +1,29 @@
+# Copy to config.yaml. Credentials are NOT stored here.
+# They are read from <creds_dir>/{mstr,snowflake,mysql}_creds.json
+# (creds_dir defaults to the config file's folder; override with --creds-dir).
+# Values set under mstr:/snowflake:/mysql: here override the JSON.
+#
+# Expected JSON keys (flat objects):
+#   mstr_creds.json:      url, username, password
+#   snowflake_creds.json: account, user, role, warehouse, database, schema,
+#                         private_key, passphrase
+#   mysql_creds.json:     host, port, database, user, password
+#
+# LLM secret: set env PLATFORM_LOGIN_SECRET (never put it in this file).
+
+llm:
+  platform_url: https://platform.example.com
+  realm: digitalai
+  scopes: [openid, dai-svc]
+  llm_service_url: https://llm.example.com
+  account_id: your-account-id
+  app_name: mstr2pbi
+  model_name: anthropic.claude-sonnet-4-6
+  temperature: 0
+  max_completion_tokens: 8096
+  timeout_seconds: 120
+  max_retries: 3
+
+sampling:
+  profiles: true
+  sample_rows: 0
