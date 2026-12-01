@@ -83,7 +83,7 @@ def test_every_flag_appears_in_report(tmp_path):
     flagged = section(t, "Unmapped/flagged items")
     for f in ["assume flat schema", "guessed column", "no target", "network_graph",
               "Margin % ]x'", "Gone"]:
-        assert f.replace("|", "\\|") in flagged or f in flagged, f
+        assert f.replace("[", "\\[").replace("]", "\\]") in flagged or f in flagged, f
     assert "Zed\\|Weird" in t
 
 
@@ -192,7 +192,7 @@ def test_dax_with_backticks_and_source_formula(tmp_path):
     assert "````dax\n\"a```b\" & \"|\"\n&`x`\n````" in dax
     assert "NEEDS REVIEW" in dax
     assert "Sum(Amount) | `x`" in dax   # inline code span, pipe is safe there
-    assert "Margin % ]x'" in dax
+    assert "Margin % \\]x'" in dax
 
 
 def test_tricky_names(tmp_path):
@@ -202,7 +202,7 @@ def test_tricky_names(tmp_path):
     ms[0]["mstr_name"] = name
     w(run, "03_mapping.json", ms)
     t = text(run)
-    assert name in t
+    assert "Wéird 'N' \\[a\\]" in t
     assert t.count("\n## ") == 8
 
 
@@ -239,3 +239,70 @@ def test_real_compile_run_dir(tmp_path):
     assert "WARNING" in section(t, "Unmapped/flagged items")
     assert "`pbip/Sales.pbip`" in t
     assert "Opens in Desktop: not yet verified" in t
+
+
+NASTY = "p|<w>&\\x"
+
+
+def test_redaction_everywhere_before_escaping(tmp_path):
+    secrets_in = ["password=hunter2", "token: abc999", "https://user:pw@host/",
+                  "-----BEGIN PRIVATE KEY-----\nMIIEQQQ\n-----END PRIVATE KEY-----"]
+    blob = " ".join(secrets_in).replace("\n", " ")
+    d = Dossier(id="D1", name=f"Title {blob} {NASTY}", pages=[Page(key="p1", name=f"Pg {blob}", visuals=[
+        Visual(key="v1", name=f"Vis {NASTY}", mstr_type=f"t {blob}",
+               metrics=[FieldRef(mstr_id="M1", name=f"Met {blob}", kind="metric",
+                                 formula=f"f({blob}) {NASTY}")])])])
+    spec = build_spec(flag=f"flag {blob} {NASTY}")
+    spec.measures[0] = spec.measures[0].model_copy(
+        update={"dax": f'"{blob} {NASTY}"', "name": f"M {NASTY}"})
+    spec.pages[0].visuals[0].title = f"vt {blob} {NASTY}"
+    run = make_run(tmp_path, notes=f"n {blob} {NASTY}", spec=spec)
+    w(run, "01_dossier.json", d.model_dump_json())
+    ms = mappings()
+    ms[0].update(mstr_name=f"token: abc999 {NASTY}", evidence=["password=hunter2 " + NASTY],
+                 flags=[f"fl {blob} {NASTY}"])
+    w(run, "03_mapping.json", ms)
+    w(run, "validation.json", {"issues": [{"severity": "warning", "path": "p",
+                                           "message": f"m {blob} {NASTY}"}]})
+    t = render_report(run, secrets=[NASTY]).read_text(encoding="utf-8")
+    for bad in ["hunter2", "abc999", "user:pw", "MIIEQQQ", NASTY, "p|<w>", "p\\|&lt;w"]:
+        assert bad not in t, bad
+    assert "***" in t
+
+
+def test_control_and_bidi_characters_stripped(tmp_path):
+    bad = "a\x00b\x0cc\u202ed\u2066e\u200ff\x7fg\u2028h"
+    spec = build_spec()
+    spec.measures[0] = spec.measures[0].model_copy(update={"dax": "x" + bad})
+    spec.pages[0].visuals[0].title = bad
+    run = make_run(tmp_path, notes="line" + bad + "\nnext", spec=spec)
+    ms = mappings()
+    ms[0]["mstr_name"] = bad
+    w(run, "03_mapping.json", ms)
+    t = text(run)
+    for ch in "\x00\x0c\u202e\u2066\u200f\x7f\u2028":
+        assert ch not in t, repr(ch)
+    assert "ab cdefg h" in t
+
+
+def test_links_neutralised(tmp_path):
+    ms = mappings()
+    ms[0]["mstr_name"] = "![x](http://evil/a.png) [c](http://evil)"
+    run = make_run(tmp_path, notes="[c](http://evil) ![i](http://evil/i.png)")
+    w(run, "03_mapping.json", ms)
+    t = text(run)
+    assert "](" not in t.replace("\\](", "")
+    assert "![" not in t.replace("!\\[", "")
+
+
+def test_oversize_and_symlink_artifacts(tmp_path):
+    run = make_run(tmp_path)
+    w(run, "report_notes.md", "x" * (5 * 1024 * 1024 + 10))
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(mappings()), encoding="utf-8")
+    (run / "03_mapping.json").unlink()
+    (run / "03_mapping.json").symlink_to(outside)
+    t = text(run)
+    assert "`report_notes.md` is too large" in t
+    assert "`03_mapping.json` could not be read (resolves outside" in t
+    assert "Zed" not in t

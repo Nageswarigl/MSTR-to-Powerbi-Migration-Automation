@@ -44,13 +44,36 @@ _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 
 
 # ---------------------------------------------------------------- text safety
-def _redact_text(text: str, secrets: list[str]) -> str:
+_SECRETS: list[str] = []   # explicit secret values for the current render (set by render_report)
+_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_LINESEP = re.compile("[\u2028\u2029\x85]")
+
+
+def _strip_controls(text: str, keep_newlines: bool = False) -> str:
+    """Drop C0/DEL controls and bidi overrides; line separators become newline or space."""
+    text = _LINESEP.sub("\n" if keep_newlines else " ", text)
+    if keep_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n") \
+            .replace("\x0c", "\n")
+    else:
+        text = re.sub("[\t\n\r\x0b\x0c]", " ", text)
+    return _CTRL.sub("", text)
+
+
+def _redact_text(text: str, secrets: list[str] | None = None) -> str:
     """Explicit secret values, then common secret shapes (PEM blocks, key=value, URL userinfo)."""
-    for s in sorted({s for s in secrets if s}, key=len, reverse=True):
+    for s in sorted({s for s in (_SECRETS if secrets is None else secrets) if s},
+                    key=len, reverse=True):
         text = text.replace(s, "***")
     text = _PEM.sub("***", text)
     text = _URL_USERINFO.sub(r"\1***@", text)
     return _KEYVAL.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+
+
+def _clean(s: Any, keep_newlines: bool = False) -> str:
+    """Single choke point for artifact-derived text: controls stripped, then redacted
+    (before any markdown/HTML escaping so secrets containing | < & \\ still match)."""
+    return _redact_text(_strip_controls(str(s), keep_newlines))
 
 
 def _html(s: str) -> str:
@@ -58,12 +81,17 @@ def _html(s: str) -> str:
 
 
 def _one_line(s: Any) -> str:
-    return " ".join(str(s).split())
+    return " ".join(_clean(s).split())
+
+
+def _links(s: str) -> str:
+    """Neutralise markdown links/images in untrusted text."""
+    return s.replace("[", "\\[").replace("]", "\\]")
 
 
 def cell(s: Any) -> str:
-    """Safe markdown table cell: single line, no raw HTML, escaped ``|`` and ``\\``."""
-    t = _html(_one_line(s)).replace("\\", "\\\\").replace("|", "\\|")
+    """Safe markdown table cell: single line, no raw HTML/links, escaped ``|`` and ``\\``."""
+    t = _links(_html(_one_line(s)).replace("\\", "\\\\")).replace("|", "\\|")
     return t if t else " "
 
 
@@ -77,27 +105,28 @@ def code(s: Any) -> str:
 
 
 def fenced(text: str, lang: str = "") -> str:
+    text = _clean(text, keep_newlines=True)
     n = max([len(m) for m in re.findall(r"`+", text)] + [2]) + 1
     fence = "`" * max(n, 3)
     return f"{fence}{lang}\n{text}\n{fence}"
 
 
 def inline(s: Any) -> str:
-    """Untrusted/free text on one line (HTML-escaped, heading/list markers neutralised)."""
-    t = _html(_one_line(s))
+    """Untrusted/free text on one line (HTML-escaped, links/heading markers neutralised)."""
+    t = _links(_html(_one_line(s)))
     return ("\\" + t) if t[:1] in "#>" else t
 
 
 def quote_untrusted(text: str, secrets: list[str]) -> str:
     """Render agent-authored free text as a block quote that cannot alter the document."""
-    text = _redact_text(text.replace("\r\n", "\n").replace("\r", "\n"), secrets)
+    text = _clean(text, keep_newlines=True)
     truncated = len(text) > MAX_NOTES_CHARS
     text = text[:MAX_NOTES_CHARS]
     out: list[str] = []
     for line in text.split("\n"):
         if len(line) > MAX_LINE_CHARS:
             line = line[:MAX_LINE_CHARS] + " ..."
-        line = _html(line)
+        line = _links(_html(line))
         m = re.match(r"\s*#+\s*(.*)$", line)
         if m:
             line = f"**{m.group(1)}**" if m.group(1).strip() else ""
@@ -108,10 +137,26 @@ def quote_untrusted(text: str, secrets: list[str]) -> str:
 
 
 # ---------------------------------------------------------------- loading
+MAX_READ_BYTES = 5 * 1024 * 1024
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _read_text(path: Path) -> tuple[str | None, str | None]:
     if not path.is_file():
         return None, f"`{path.name}` is not available (file not found)."
+    if not _inside(path, path.parent):
+        return None, f"`{path.name}` could not be read (resolves outside the run directory)."
     try:
+        if path.stat().st_size > MAX_READ_BYTES:
+            return None, (f"`{path.name}` is too large (over {MAX_READ_BYTES // (1024 * 1024)} "
+                          "MB); ignored.")
         return path.read_text(encoding="utf-8"), None
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"`{path.name}` could not be read ({type(exc).__name__})."
@@ -197,7 +242,8 @@ def _version() -> str:
 
 
 def _find_pbip(run_dir: Path, spec: ReportSpec | None) -> str:
-    found = sorted((run_dir / "pbip").glob("*.pbip")) if (run_dir / "pbip").is_dir() else []
+    found = sorted(p for p in (run_dir / "pbip").glob("*.pbip") if _inside(p, run_dir)) \
+        if (run_dir / "pbip").is_dir() else []
     if found:
         return found[0].relative_to(run_dir).as_posix()
     return "pbip/<name>.pbip" if spec is None else f"pbip/{spec.name}.pbip (not found)"
@@ -485,6 +531,14 @@ def render_report(run_dir: Path, secrets: list[str] | None = None) -> Path:
     already redacted by the agent tools; this is a second line of defence)."""
     run_dir = Path(run_dir)
     secrets = list(secrets or [])
+    _SECRETS[:] = secrets
+    try:
+        return _render(run_dir, secrets)
+    finally:
+        _SECRETS.clear()
+
+
+def _render(run_dir: Path, secrets: list[str]) -> Path:
     notes: list[str] = []
     dossier, n1 = _load_model(run_dir / DOSSIER_FILE, Dossier)
     schemas, n2 = _read_json(run_dir / SCHEMAS_FILE)
@@ -520,7 +574,9 @@ def render_report(run_dir: Path, secrets: list[str] | None = None) -> Path:
     L += _flagged(items, issues, secrets)
     L += _implementation(spec)
     L += _checklist(spec, maps, run_dir, items)
-    text = _redact_text_explicit("\n".join(L).rstrip("\n") + "\n", secrets)
+    text = "\n".join(L).rstrip("\n") + "\n"
+    for sec in sorted({x for x in secrets if x}, key=len, reverse=True):  # safety net
+        text = text.replace(sec, "***")
 
     run_dir.mkdir(parents=True, exist_ok=True)
     out = run_dir / REPORT_FILE
@@ -536,9 +592,3 @@ def render_report(run_dir: Path, secrets: list[str] | None = None) -> Path:
             pass
         raise
     return out
-
-
-def _redact_text_explicit(text: str, secrets: list[str]) -> str:
-    for s in sorted({s for s in secrets if s}, key=len, reverse=True):
-        text = text.replace(s, "***")
-    return text
