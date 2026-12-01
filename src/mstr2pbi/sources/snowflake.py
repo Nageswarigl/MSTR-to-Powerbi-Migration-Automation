@@ -110,7 +110,7 @@ class SnowflakeMetadata:
         rows, _ = self._run("SELECT GET_DDL('VIEW', %s)", (quoted,))
         return str(rows[0][0]) if rows else ""
 
-    def _qualified(self, name: str) -> str:
+    def _qualified(self, name: "str | tuple[str, ...]") -> str:
         schema, table = self._schema_and_table(name)
         return quote_identifier((schema, table) if schema else (table,), '"')
 

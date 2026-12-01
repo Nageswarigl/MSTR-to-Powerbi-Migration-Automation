@@ -55,7 +55,7 @@ class MysqlMetadata:
         return [str(r[0]) for r in rows]
 
     def describe(self, table: str) -> list[ColumnInfo]:
-        rows, _ = self._run(f"DESCRIBE {quote_identifier(table, "`")}")
+        rows, _ = self._run(f"DESCRIBE {quote_identifier(table, '`')}")
         # DESCRIBE columns: Field, Type, Null, Key, Default, Extra
         return [ColumnInfo(str(r[0]), str(r[1]), str(r[2]).upper() == "YES") for r in rows]
 

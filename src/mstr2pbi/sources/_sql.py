@@ -42,9 +42,6 @@ class ColumnProfile:
     null_rate: float | None
 
 
-Name = "str | tuple[str, ...]"  # a single identifier, or (schema, table) parts
-
-
 def check_part(name: str) -> str:
     if not isinstance(name, str) or not name or len(name) > 255 or _CONTROL_RE.search(name):
         raise UnsafeIdentifierError("identifier is empty, too long or has control characters")
