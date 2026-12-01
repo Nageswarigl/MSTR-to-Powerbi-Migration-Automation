@@ -1,0 +1,195 @@
+{
+  "_comment": "Synthetic MstrClient bundle (shape of GET /api/v2/dossiers/{id}/definition + instance payload + visualization definitions + prompts) covering two chapters, page selectors, a visualization-as-filter selector, a panel stack, prompts, a derived metric and an advanced (custom) visual type. All names invented.",
+  "definition": {
+    "id": "5A1E0000000000000000000000000001",
+    "name": "Synthetic Sales Overview",
+    "datasets": [
+      {
+        "id": "5A1E00000000000000000000000000D1",
+        "name": "sales_dataset",
+        "availableObjects": [
+          {"id": "5A1E00000000000000000000000000A1", "name": "Region", "type": "attribute",
+           "forms": [
+             {"id": "45C11FA478E745FEA08D781CEA190FE5", "name": "ID", "dataType": "varChar", "baseFormCategory": "ID", "baseFormType": "text"},
+             {"id": "CCFBE2A5EADB4F50941FB879CCF1721C", "name": "DESC", "dataType": "varChar", "baseFormCategory": "DESC", "baseFormType": "text"}
+           ]},
+          {"id": "5A1E00000000000000000000000000A2", "name": "Order date", "type": "attribute",
+           "forms": [
+             {"id": "45C11FA478E745FEA08D781CEA190FE5", "name": "ID", "dataType": "timeStamp", "baseFormCategory": "ID", "baseFormType": "dateTime"}
+           ]},
+          {"id": "5A1E00000000000000000000000000B1", "name": "Revenue", "type": "metric", "dataType": "double"},
+          {"id": "5A1E00000000000000000000000000B2", "name": "Cost", "type": "metric", "dataType": "double"}
+        ]
+      }
+    ],
+    "currentChapter": "K1",
+    "chapters": [
+      {
+        "key": "K1",
+        "name": "Overview",
+        "filters": [
+          {
+            "key": "W5A1E00000000000000000000000000F1",
+            "name": "Region",
+            "summary": "Region In List East, West",
+            "source": {"id": "5A1E00000000000000000000000000A1", "name": "Region", "type": 12},
+            "synchronizedAcrossChapter": false,
+            "selectorType": "attribute_element_list",
+            "displayStyle": "check_boxes",
+            "hasAllOption": true,
+            "targets": [],
+            "multiSelectionAllowed": true,
+            "currentSelection": {
+              "selectionStatus": "included",
+              "allSelected": false,
+              "elements": [
+                {"id": "hEast;5A1E00000000000000000000000000A1", "name": "East"},
+                {"id": "hWest;5A1E00000000000000000000000000A1", "name": "West"}
+              ]
+            }
+          }
+        ],
+        "pages": [
+          {
+            "key": "K2",
+            "name": "Summary",
+            "visualizations": [
+              {"key": "W5A1E00000000000000000000000000V1", "name": "Revenue by region", "visualizationType": "bar_chart",
+               "selector": {
+                 "visualizationKey": "W5A1E00000000000000000000000000V1",
+                 "selectorType": "visualization_as_filter",
+                 "targets": [{"key": "W5A1E00000000000000000000000000V2"}],
+                 "currentSelection": {"selectionStatus": "included", "expression": {"operator": "And", "operands": []}}
+               }},
+              {"key": "W5A1E00000000000000000000000000V2", "name": "Margin KPI", "visualizationType": "kpi"}
+            ],
+            "fields": [
+              {"key": "W5A1E00000000000000000000000000T1", "name": "Title text", "fieldType": "text"}
+            ],
+            "selectors": [
+              {
+                "key": "W5A1E00000000000000000000000000S1",
+                "name": "Order date",
+                "summary": "Order date In List (All)",
+                "source": {"id": "5A1E00000000000000000000000000A2", "name": "Order date", "type": 12},
+                "selectorType": "attribute_element_list",
+                "displayStyle": "combo_box",
+                "hasAllOption": true,
+                "targets": [{"key": "W5A1E00000000000000000000000000V1"}, {"key": "W5A1E00000000000000000000000000V2"}],
+                "multiSelectionAllowed": true,
+                "currentSelection": {"selectionStatus": "included", "allSelected": true}
+              },
+              {
+                "key": "W5A1E00000000000000000000000000S2",
+                "name": "Exclude region",
+                "summary": "Region Not In List North",
+                "source": {"id": "5A1E00000000000000000000000000A1", "name": "Region", "type": 12},
+                "selectorType": "attribute_element_list",
+                "displayStyle": "check_boxes",
+                "hasAllOption": false,
+                "targets": [{"key": "W5A1E00000000000000000000000000V1"}],
+                "multiSelectionAllowed": true,
+                "currentSelection": {"selectionStatus": "excluded", "allSelected": false,
+                  "elements": [{"id": "hNorth;5A1E00000000000000000000000000A1", "name": "North"}]}
+              }
+            ],
+            "panelStacks": [
+              {
+                "key": "W5A1E00000000000000000000000000P0",
+                "name": "Panel Stack 1",
+                "panels": [
+                  {"key": "W5A1E00000000000000000000000000P1", "name": "Trend",
+                   "visualizations": [{"key": "W5A1E00000000000000000000000000V3", "name": "Revenue trend", "visualizationType": "line_chart"}]},
+                  {"key": "W5A1E00000000000000000000000000P2", "name": "Flow",
+                   "visualizations": [{"key": "W5A1E00000000000000000000000000V4", "name": "Order flow", "visualizationType": "sankey_diagram"}]}
+                ],
+                "currentPanelKey": "W5A1E00000000000000000000000000P1"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "key": "K3",
+        "name": "Detail",
+        "filters": [],
+        "pages": [
+          {
+            "key": "K4",
+            "name": "Empty page",
+            "visualizations": []
+          }
+        ]
+      }
+    ]
+  },
+  "instance": {
+    "datasets": {
+      "5A1E00000000000000000000000000D1": {
+        "name": "sales_dataset",
+        "type": 3,
+        "st": 768,
+        "att": [
+          {"t": 12, "n": "Region", "did": "5A1E00000000000000000000000000A1", "fs": [{"fid": "45C11FA478E745FEA08D781CEA190FE5", "fnm": "ID"}, {"fid": "CCFBE2A5EADB4F50941FB879CCF1721C", "fnm": "DESC"}]},
+          {"t": 12, "n": "Order date", "did": "5A1E00000000000000000000000000A2", "fs": [{"fid": "45C11FA478E745FEA08D781CEA190FE5", "fnm": "ID"}]}
+        ],
+        "mx": [
+          {"t": 4, "n": "Revenue", "did": "5A1E00000000000000000000000000B1", "um": false},
+          {"t": 4, "n": "Cost", "did": "5A1E00000000000000000000000000B2", "um": false},
+          {"t": 4, "n": "Margin %", "did": "5A1E00000000000000000000000000B3", "um": true, "isSmart": true, "dt": 0, "f": "([Revenue] - [Cost]) / [Revenue]"}
+        ]
+      }
+    },
+    "layouts": [
+      {
+        "k": "K1",
+        "title": "Overview",
+        "loaded": true,
+        "units": {
+          "K2": {"pnk": "K1", "t": 3, "n": "Summary"},
+          "W5A1E00000000000000000000000000V1": {"pnk": "K2", "t": 521, "n": "Revenue by region", "fmts": {"top": "10px", "left": "20px", "width": "400px", "height": "300px"}},
+          "W5A1E00000000000000000000000000V2": {"pnk": "K2", "t": 522, "n": "Margin KPI", "fmts": {"top": "10px", "left": "430px", "width": "200px", "height": "100px"}, "vis": {"vn": "KPI"}},
+          "W5A1E00000000000000000000000000T1": {"pnk": "K2", "t": 101, "n": "Title text", "fmts": {"top": "0", "left": "0", "width": "600px", "height": "20px"}},
+          "W5A1E00000000000000000000000000V3": {"pnk": "W5A1E00000000000000000000000000P1", "t": 521, "n": "Revenue trend", "fmts": {"top": "0", "left": "0", "width": "500.5px", "height": "250px"}}
+        }
+      }
+    ]
+  },
+  "visualizations": {
+    "W5A1E00000000000000000000000000V1": {
+      "key": "W5A1E00000000000000000000000000V1", "name": "Revenue by region", "isGrid": false, "visualizationType": "bar_chart",
+      "definition": {"grid": {
+        "crossTab": false, "metricsPosition": {"axis": "columns", "index": 0},
+        "rows": [{"name": "Region", "id": "5A1E00000000000000000000000000A1", "type": "attribute",
+                  "forms": [{"id": "CCFBE2A5EADB4F50941FB879CCF1721C", "name": "DESC", "dataType": "varChar", "baseFormCategory": "DESC", "baseFormType": "text"}]}],
+        "columns": [{"name": "Metrics", "id": "00000000000000000000000000000000", "type": "templateMetrics",
+                     "elements": [{"name": "Revenue", "id": "5A1E00000000000000000000000000B1", "type": "metric", "dataType": "double"}]}],
+        "sorting": {"rows": [], "columns": [], "pageBy": []}, "thresholds": []}}
+    },
+    "W5A1E00000000000000000000000000V2": {
+      "key": "W5A1E00000000000000000000000000V2", "name": "Margin KPI", "isGrid": false,
+      "definition": {"grid": {
+        "crossTab": false, "metricsPosition": {"axis": "columns", "index": 0},
+        "rows": [],
+        "columns": [{"name": "Metrics", "id": "00000000000000000000000000000000", "type": "templateMetrics",
+                     "elements": [{"name": "Margin %", "id": "5A1E00000000000000000000000000B3", "type": "metric", "derived": true, "dataType": "double"}]}],
+        "sorting": {"rows": [], "columns": [], "pageBy": []}, "thresholds": []}}
+    },
+    "W5A1E00000000000000000000000000V3": {
+      "key": "W5A1E00000000000000000000000000V3", "name": "Revenue trend", "isGrid": false, "visualizationType": "line_chart",
+      "definition": {"grid": {
+        "crossTab": true, "metricsPosition": {"axis": "rows", "index": 0},
+        "rows": [{"name": "Metrics", "id": "00000000000000000000000000000000", "type": "templateMetrics",
+                  "elements": [{"name": "Revenue", "id": "5A1E00000000000000000000000000B1", "type": "metric"},
+                               {"name": "Cost", "id": "5A1E00000000000000000000000000B2", "type": "metric"}]}],
+        "columns": [{"name": "Order date", "id": "5A1E00000000000000000000000000A2", "type": "attribute",
+                     "forms": [{"id": "45C11FA478E745FEA08D781CEA190FE5", "name": "ID", "dataType": "timeStamp", "baseFormCategory": "ID", "baseFormType": "dateTime"}]}],
+        "sorting": {"rows": [], "columns": [], "pageBy": []}, "thresholds": []}}
+    }
+  },
+  "prompts": [
+    {"key": "P1", "id": "5A1E00000000000000000000000000C1", "name": "Choose year", "title": "Year", "type": "ELEMENTS", "required": false,
+     "defaultAnswers": [{"id": "h2026;5A1E00000000000000000000000000A2", "name": "2026"}]},
+    {"key": "P2", "id": "5A1E00000000000000000000000000C2", "name": "Minimum revenue", "type": "VALUE", "required": true, "defaultAnswer": 1000}
+  ]
+}

@@ -14,6 +14,10 @@ class MstrSettings(BaseModel):
     url: str
     username: str
     password: SecretStr
+    # Project to read dossiers from (set in config.yaml under mstr:, or in the creds JSON).
+    project_id: str | None = None
+    # 1 = standard auth (verified on 11.3.1260); 16 = LDAP.
+    login_mode: int = 1
 
 
 class SnowflakeSettings(BaseModel):

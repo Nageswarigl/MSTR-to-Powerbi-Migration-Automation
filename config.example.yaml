@@ -11,6 +11,12 @@
 #
 # LLM secret: set env PLATFORM_LOGIN_SECRET (never put it in this file).
 
+mstr:
+  # REST API base is derived from the creds url: <scheme>://<host>/Library/api
+  # (unless the url already contains /api). See docs/mstr-api-findings.md.
+  project_id: 2B56FACA0046FBDB54EBEDA9229C93DD
+  login_mode: 1
+
 llm:
   platform_url: https://platform.example.com
   realm: digitalai
