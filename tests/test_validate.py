@@ -261,7 +261,7 @@ def test_out_of_root_bypath_relative_and_absolute(tmp_path):
     proj = tmp_path / "proj"
     proj.mkdir()
     pbip = build(proj)
-    for path in ("../outside", str(outside)):
+    for path in ("../../outside", str(outside)):
         set_pbir_path(pbip, path)
         issues = validate_pbip(pbip)
         assert any("escapes the PBIP root" in i.message and i.path.endswith("definition.pbir")
