@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 
 class MstrSettings(BaseModel):
@@ -88,10 +88,13 @@ def _read_creds(creds_dir: Path, section: str) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"Credentials file not found: {path}")
     try:
-        return json.loads(path.read_text())
+        content = json.loads(path.read_text())
     except json.JSONDecodeError as exc:
         # do not echo file contents
         raise ValueError(f"Credentials file {path} is not valid JSON (line {exc.lineno})") from None
+    if not isinstance(content, dict):
+        raise ValueError(f"Credentials file {path} must contain a JSON object")
+    return content
 
 
 def load_settings(config_path: Path, creds_dir: Path | None = None) -> Settings:
@@ -105,4 +108,14 @@ def load_settings(config_path: Path, creds_dir: Path | None = None) -> Settings:
     env_secret = os.environ.get("PLATFORM_LOGIN_SECRET")
     if env_secret:
         data.setdefault("llm", {})["platform_login_secret"] = env_secret
-    return Settings.model_validate(data)
+    try:
+        return Settings.model_validate(data)
+    except ValidationError as err:
+        # never include input values: they contain secrets
+        problems = "; ".join(
+            f"{'.'.join(str(x) for x in e['loc'])} ({e['type']})" for e in err.errors()
+        )
+        raise ValueError(
+            f"Invalid settings (sections read from {config_path} and "
+            f"{{mstr,snowflake,mysql}}_creds.json in {creds_dir}): {problems}"
+        ) from None

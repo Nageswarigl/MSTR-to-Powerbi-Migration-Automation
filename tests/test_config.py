@@ -67,3 +67,26 @@ def test_missing_creds_file_error_names_file_not_contents(setup):
         load_settings(cfg, creds_dir=d)
     assert "mysql_creds.json" in str(e.value)
     assert "pw-my" not in str(e.value)
+
+
+def test_validation_error_does_not_leak_secrets(setup):
+    d, cfg = setup
+    bad = dict(FAKE["mysql"])
+    del bad["host"]
+    bad["password"] = "LEAKME-sibling"
+    (d / "mysql_creds.json").write_text(json.dumps(bad))
+    with pytest.raises(ValueError) as e:
+        load_settings(cfg, creds_dir=d)
+    msg = str(e.value)
+    assert "LEAKME-sibling" not in msg
+    assert "input_value" not in msg
+    assert "mysql" in msg and "host" in msg
+
+
+def test_non_object_creds_file_raises_clear_error(setup):
+    d, cfg = setup
+    (d / "mstr_creds.json").write_text(json.dumps(["secret-in-list"]))
+    with pytest.raises(ValueError) as e:
+        load_settings(cfg, creds_dir=d)
+    assert "mstr_creds.json" in str(e.value)
+    assert "secret-in-list" not in str(e.value)
