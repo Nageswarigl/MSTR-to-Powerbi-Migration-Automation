@@ -50,7 +50,9 @@ def preflight(llm: ChatOpenAI) -> None:
     except (AuthTokenError, OpenIDConfigError) as exc:
         raise PreflightError(f"LLM authentication failed: {exc}") from None
     except Exception as exc:  # noqa: BLE001 - surface class only, never request details
-        raise PreflightError(f"LLM request failed: {type(exc).__name__}") from None
+        status = getattr(exc, "status_code", None)
+        detail = f" (HTTP {status})" if isinstance(status, int) else ""
+        raise PreflightError(f"LLM request failed: {type(exc).__name__}{detail}") from None
     if not getattr(msg, "tool_calls", None):
         raise PreflightError(
             "LLM responded but did not call the test tool; the model/service may not support tool calling")

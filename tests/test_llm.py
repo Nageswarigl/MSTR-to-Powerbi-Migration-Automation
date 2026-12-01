@@ -128,3 +128,69 @@ def test_preflight_fails_clearly_when_model_does_not_call_tool():
                       lambda r: httpx.Response(200, json=_chat_ok(tool=False)))))
     with pytest.raises(PreflightError, match="tool"):
         preflight(llm)
+
+
+# --- identity-server transient failure handling ---
+from mstr2pbi.llm.auth import AuthTokenError  # noqa: E402
+
+
+def _post_calls():
+    return [c for c in responses.calls if c.request.method == "POST"]
+
+
+def _get(**kw):
+    sleeps = []
+    out = get_bearer_token("digitalai", "cid", "s3cret", PLAT, ("openid",), 10,
+                           sleep=sleeps.append, **kw)
+    return out, sleeps
+
+
+@responses.activate
+def test_discovery_503_then_200_succeeds():
+    responses.add(responses.GET, DISC, status=503)
+    responses.add(responses.GET, DISC, json={"token_endpoint": TOK})
+    responses.add(responses.POST, TOK, json={"access_token": "t"})
+    (tok, _), sleeps = _get(max_retries=3)
+    assert tok == "t" and len(sleeps) == 1
+
+
+@responses.activate
+def test_token_post_429_then_200_succeeds():
+    responses.add(responses.GET, DISC, json={"token_endpoint": TOK})
+    responses.add(responses.POST, TOK, status=429)
+    responses.add(responses.POST, TOK, json={"access_token": "t"})
+    (tok, _), _s = _get(max_retries=3)
+    assert tok == "t" and len(_post_calls()) == 2
+
+
+@responses.activate
+def test_token_post_401_fails_after_one_attempt():
+    responses.add(responses.GET, DISC, json={"token_endpoint": TOK})
+    responses.add(responses.POST, TOK, status=401)
+    sleeps = []
+    with pytest.raises(AuthTokenError):
+        get_bearer_token("digitalai", "cid", "s3cret", PLAT, ("openid",), 10,
+                         max_retries=3, sleep=sleeps.append)
+    assert len(_post_calls()) == 1 and sleeps == []
+
+
+@responses.activate
+def test_persistent_5xx_exhausts_retries_without_leaking():
+    responses.add(responses.GET, DISC, json={"token_endpoint": TOK})
+    responses.add(responses.POST, TOK, status=502)
+    sleeps = []
+    with pytest.raises(AuthTokenError) as ei:
+        get_bearer_token("digitalai", "cid", "s3cret", PLAT, ("openid",), 10,
+                         max_retries=2, sleep=sleeps.append)
+    assert len(_post_calls()) == 3 and len(sleeps) == 2
+    msg = str(ei.value)
+    assert "s3cret" not in msg and "idp.test" not in msg and "502" in msg
+
+
+@responses.activate
+def test_token_provider_honours_max_retries():
+    responses.add(responses.GET, DISC, json={"token_endpoint": TOK})
+    responses.add(responses.POST, TOK, status=500)
+    responses.add(responses.POST, TOK, json={"access_token": "t"})
+    tp = TokenProvider(llm_settings(max_retries=1), sleep=lambda _s: None)
+    assert tp.token() == "t"
