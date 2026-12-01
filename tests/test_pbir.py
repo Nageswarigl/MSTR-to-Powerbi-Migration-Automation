@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from mstr2pbi.compile.pbir import (
-    EMPTY_REPORT_FLAG, PAGE_HEIGHT, PAGE_WIDTH, VISUAL_KIND_MAP, compile_report,
+    EMPTY_REPORT_FLAG, PAGE_HEIGHT, PAGE_WIDTH, VISUAL_KIND_MAP, compile_report, report_notes,
 )
 from mstr2pbi.models import (
     Box, ColumnSpec, MeasureSpec, PageSpec, ReportSpec, TableSpec, VisualSpec, col_ref,
@@ -125,9 +125,11 @@ def test_empty_dossier_produces_one_blank_page(tmp_path, schema_validate):
     assert not (pf.parent / "visuals").exists()
     pages = load(rdir / "definition" / "pages" / "pages.json")
     assert pages["pageOrder"] == [page["name"]]
-    assert EMPTY_REPORT_FLAG in spec.flags
+    assert spec.flags == []  # compiler is pure: the input spec is not mutated
+    assert report_notes(spec) == [EMPTY_REPORT_FLAG]
+    before = spec.model_dump_json()
     compile_report(spec, rdir, MODEL_DIR)
-    assert spec.flags.count(EMPTY_REPORT_FLAG) == 1
+    assert spec.model_dump_json() == before
     for p in written:
         schema_validate(p)
 
@@ -143,7 +145,8 @@ def test_page_without_visuals_ok(tmp_path, schema_validate):
     names = {p["displayName"]: p["name"] for p in pages}
     assert order == [names["Empty"], names["Second"]]
     assert len(visual_files(rdir)) == 1
-    assert EMPTY_REPORT_FLAG not in spec.flags
+    assert report_notes(spec) == []
+    assert spec.flags == []
     for p in written:
         schema_validate(p)
 
@@ -367,3 +370,22 @@ def test_no_spec_flags_written(tmp_path):
     for raw in read_tree(rdir).values():
         assert b"hunter2" not in raw and b"SECRET-NOTE" not in raw
         assert b"example.invalid" not in raw
+
+
+def test_report_json_has_no_theme_reference(tmp_path, schema_validate):
+    rdir = report_dir(tmp_path)
+    compile_report(make_spec([PageSpec(key="p1", name="P", visuals=[visual()])]), rdir, MODEL_DIR)
+    rep = load(rdir / "definition" / "report.json")
+    assert rep["themeCollection"] == {}
+    assert "resourcePackages" not in rep
+    raw = (rdir / "definition" / "report.json").read_text(encoding="utf-8")
+    assert "baseTheme" not in raw and "SharedResources" not in raw
+    assert not (rdir / "StaticResources").exists()
+    schema_validate(rdir / "definition" / "report.json")
+
+
+def test_schema_urls_share_version_constants():
+    from mstr2pbi.compile import pbir
+    assert pbir.REPORT_SCHEMA.endswith(f"/report/{pbir.REPORT_SCHEMA_VERSION}/schema.json")
+    assert pbir.PAGE_SCHEMA.endswith(f"/page/{pbir.PAGE_SCHEMA_VERSION}/schema.json")
+    assert pbir.VISUAL_SCHEMA.endswith(f"/visualContainer/{pbir.VISUAL_SCHEMA_VERSION}/schema.json")

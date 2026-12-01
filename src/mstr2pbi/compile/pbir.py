@@ -60,8 +60,9 @@ Field projections: ``{"Column"|"Measure": {"Expression": {"SourceRef": {"Entity"
 a measure's Entity is its home table from ``spec.measures``.
 
 Pages: 1280x720 (FitToPage); a page grows to fit visuals that extend beyond it. A spec with
-no pages yields one blank "Page 1" and appends ``EMPTY_REPORT_FLAG`` to ``spec.flags``
-(once). Nothing from ``spec.flags`` or the MySQL connection is written. Recompiling
+no pages yields one blank "Page 1"; ``report_notes(spec)`` then returns ``EMPTY_REPORT_FLAG``
+for REPORT.md (the compiler never mutates the spec). ``report.json`` has an empty
+``themeCollection`` (Desktop's built-in default theme; no theme files). Nothing from ``spec.flags`` or the MySQL connection is written. Recompiling
 deletes ``<out_dir>/definition`` first, only when ``out_dir`` is named ``*.Report``.
 Files are UTF-8 without BOM, LF, 2-space JSON with a fixed key order and trailing newline.
 """
@@ -75,17 +76,20 @@ from pathlib import Path
 from mstr2pbi.models import PageSpec, ReportSpec, VisualSpec, parse_ref
 
 SCHEMA_BASE = "https://developer.microsoft.com/json-schemas/fabric/item/report/"
-PBIR_SCHEMA = SCHEMA_BASE + "definitionProperties/2.0.0/schema.json"
-VERSION_SCHEMA = SCHEMA_BASE + "definition/versionMetadata/1.0.0/schema.json"
-REPORT_SCHEMA = SCHEMA_BASE + "definition/report/3.3.0/schema.json"
-PAGES_SCHEMA = SCHEMA_BASE + "definition/pagesMetadata/1.1.0/schema.json"
-PAGE_SCHEMA = SCHEMA_BASE + "definition/page/2.1.0/schema.json"
-VISUAL_SCHEMA = SCHEMA_BASE + "definition/visualContainer/2.9.0/schema.json"
+PBIR_SCHEMA_VERSION = "2.0.0"      # definitionProperties (definition.pbir)
+VERSION_SCHEMA_VERSION = "1.0.0"   # versionMetadata
+REPORT_SCHEMA_VERSION = "3.3.0"    # report
+PAGES_SCHEMA_VERSION = "1.1.0"     # pagesMetadata
+PAGE_SCHEMA_VERSION = "2.1.0"      # page
+VISUAL_SCHEMA_VERSION = "2.9.0"    # visualContainer
+PBIR_SCHEMA = SCHEMA_BASE + f"definitionProperties/{PBIR_SCHEMA_VERSION}/schema.json"
+VERSION_SCHEMA = SCHEMA_BASE + f"definition/versionMetadata/{VERSION_SCHEMA_VERSION}/schema.json"
+REPORT_SCHEMA = SCHEMA_BASE + f"definition/report/{REPORT_SCHEMA_VERSION}/schema.json"
+PAGES_SCHEMA = SCHEMA_BASE + f"definition/pagesMetadata/{PAGES_SCHEMA_VERSION}/schema.json"
+PAGE_SCHEMA = SCHEMA_BASE + f"definition/page/{PAGE_SCHEMA_VERSION}/schema.json"
+VISUAL_SCHEMA = SCHEMA_BASE + f"definition/visualContainer/{VISUAL_SCHEMA_VERSION}/schema.json"
 PBIR_VERSION = "4.0"           # definition.pbir: >= 4.0 allows the PBIR definition folder
 PBIR_FORMAT_VERSION = "2.0.0"  # definition/version.json
-BASE_THEME = {"name": "CY25SU12",
-              "reportVersionAtImport": {"visual": "2.9.0", "report": "3.3.0", "page": "2.1.0"},
-              "type": "SharedResources"}
 PAGE_WIDTH = 1280
 PAGE_HEIGHT = 720
 EMPTY_REPORT_FLAG = ("Dossier spec has no pages: the report contains one blank page "
@@ -292,7 +296,9 @@ def _check(spec: ReportSpec) -> None:
 def _report_json() -> dict:
     return {
         "$schema": REPORT_SCHEMA,
-        "themeCollection": {"baseTheme": BASE_THEME},
+        # required by the schema; left empty (no baseTheme / resourcePackages / StaticResources)
+        # so Desktop applies its built-in default theme instead of a half-referenced one
+        "themeCollection": {},
         "settings": {
             "useStylableVisualContainerHeader": True,
             "defaultFilterActionIsDataFilter": True,
@@ -301,6 +307,11 @@ def _report_json() -> dict:
             "useEnhancedTooltips": True,
         },
     }
+
+
+def report_notes(spec: ReportSpec) -> list[str]:
+    """Spec-level notes that the compiled report implies (for REPORT.md); pure."""
+    return [EMPTY_REPORT_FLAG] if not spec.pages else []
 
 
 def compile_report(spec: ReportSpec, out_dir: Path, model_dir_name: str) -> list[Path]:
@@ -326,8 +337,6 @@ def compile_report(spec: ReportSpec, out_dir: Path, model_dir_name: str) -> list
     pages = list(spec.pages)
     if not pages:
         pages = [PageSpec(key=_BLANK_PAGE_KEY, name="Page 1")]
-        if EMPTY_REPORT_FLAG not in spec.flags:
-            spec.flags.append(EMPTY_REPORT_FLAG)
     order: list[str] = []
     page_files: list[tuple[Path, dict]] = []
     for i, page in enumerate(pages, start=1):

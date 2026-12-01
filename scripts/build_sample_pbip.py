@@ -1,6 +1,6 @@
 """Build a small sample PBIP for the manual Power BI Desktop check (Task 7 manual gate).
 
-Usage: ``.venv/bin/python scripts/build_sample_pbip.py [out_dir]`` (default ``./sample_output``).
+Usage: ``.venv/bin/python scripts/build_sample_pbip.py [out_dir]`` (default: ``sample_output/`` at the repo root, git-ignored).
 Prints the path of the generated ``.pbip``. The MySQL source is deliberately fake
 (``example.invalid`` / ``sample_datamart``), so Desktop opens the report and model but the
 data refresh fails. That failure is expected: this check is about the file format.
@@ -69,7 +69,8 @@ def sample_spec() -> ReportSpec:
 
 
 def main() -> None:
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("sample_output")
+    default = Path(__file__).resolve().parents[1] / "sample_output"
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else default
     print(compile_pbip(sample_spec(), out).resolve())
 
 
