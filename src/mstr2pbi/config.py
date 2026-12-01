@@ -49,6 +49,7 @@ class LlmSettings(BaseModel):
     max_completion_tokens: int = 8096
     timeout_seconds: int = 120
     max_retries: int = 3
+    platform_login_id: str | None = None
     platform_login_secret: SecretStr | None = None
 
 
@@ -105,6 +106,9 @@ def load_settings(config_path: Path, creds_dir: Path | None = None) -> Settings:
         merged = _read_creds(creds_dir, section)
         merged.update(data.get(section) or {})  # yaml may override
         data[section] = merged
+    env_id = os.environ.get("PLATFORM_LOGIN_ID")
+    if env_id:
+        data.setdefault("llm", {})["platform_login_id"] = env_id
     env_secret = os.environ.get("PLATFORM_LOGIN_SECRET")
     if env_secret:
         data.setdefault("llm", {})["platform_login_secret"] = env_secret
