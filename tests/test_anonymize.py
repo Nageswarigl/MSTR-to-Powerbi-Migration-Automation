@@ -1,5 +1,8 @@
 import json
+import re
 from pathlib import Path
+
+import pytest
 
 from mstr2pbi.anonymize import anonymize
 
@@ -116,6 +119,103 @@ def test_anonymize_formula_level_names_and_inline_ids():
     assert "Case((s_" in out and "> 0.5), 1, 0)" in out
     hashed = anonymize({"id": "E257EE2701604E4DA6B9CA909DCB98E9"}, seed="s1")["id"]
     assert f"<{hashed}>" in out
+
+
+PSEUDO = r"s_[0-9a-f]{10}"
+
+
+@pytest.mark.parametrize(
+    "formula,names",
+    [
+        ("Case((Margin < 0.5),1,0)", ["Margin"]),
+        ("Case((Margin<0.5),1,0)", ["Margin"]),
+        ("Region = 'East'", ["Region", "East"]),
+        ("Revenue <> 0", ["Revenue"]),
+        ("Revenue>=10 And Cost<=5", ["Revenue", "Cost"]),
+        ("Sum(Österreich) + Count(Ümsatz_ÅR)", ["Österreich", "Ümsatz_ÅR", "sterreich", "msatz"]),
+        ("a.Customer_name", ["Customer_name"]),
+        ("Customer@DESC = 'Bob' And [Sales Rep]@[Full name] <> 'x'",
+         ["Customer", "DESC", "Bob", "Sales Rep", "Full name"]),
+        ("Max(Revenue){Region+, ~Country}", ["Revenue", "Region", "Country"]),
+        ("Rank<BreakBy={Region}, ASC=False>(Revenue)", ["Region", "Revenue"]),
+    ],
+)
+def test_anonymize_formula_removes_bare_names(formula, names):
+    out = anonymize({"f": formula}, seed="s1")["f"]
+    for n in names:
+        assert n not in out, (n, out)
+
+
+@pytest.mark.parametrize(
+    "formula,kept_prefix",
+    [
+        ("Sum<UseLookupForAttributes=False >([X]){~+}", "Sum<UseLookupForAttributes=False >(["),
+        ("Count<Null=True , UseLookupForAttributes=False >(\"x\"){~}",
+         "Count<Null=True , UseLookupForAttributes=False >(\""),
+        ("Rank<BreakBy={Region}, ASC=False>(Revenue)", "Rank<BreakBy={s_"),
+    ],
+)
+def test_anonymize_formula_keeps_parameter_blocks(formula, kept_prefix):
+    out = anonymize({"f": formula}, seed="s1")["f"]
+    assert out.startswith(kept_prefix), out
+    assert re.search(r"ASC=False>\(" + PSEUDO + r"\)$", out) or "ASC" not in formula
+
+
+def test_anonymize_formula_operators_and_numbers_kept():
+    out = anonymize({"f": "Case((Margin < 0.5),1,0) + (Revenue <> 0) + 1e5"}, seed="s1")["f"]
+    assert re.fullmatch(rf"Case\(\({PSEUDO} < 0\.5\),1,0\) \+ \({PSEUDO} <> 0\) \+ 1e5", out), out
+
+
+# ---- structural scan of committed, anonymised fixtures ----
+from mstr2pbi.anonymize import KEEP_KEYS  # noqa: E402
+
+FORMULA_KEYS = {"f", "formula", "text"}
+# MSTR function / parameter / keyword names allowed verbatim in anonymised formulas.
+MSTR_FORMULA_WORDS = {
+    "sum", "avg", "count", "median", "max", "min", "case", "if", "rank", "abs", "stdev",
+    "uselookupforattributes", "null", "true", "false", "and", "or", "not", "distinct",
+    "breakby", "sortby", "asc", "fact", "attribute", "in", "between", "like", "is",
+}
+_HASHED = re.compile(r"[A-Z]{0,3}[0-9A-F]{32}")
+_ELEM = re.compile(rf"h{PSEUDO};[0-9A-F]{{32}}")
+_SAFE_TOKEN = re.compile(rf"\[{PSEUDO}\]|'{PSEUDO}'|\"{PSEUDO}\"|{PSEUDO}|[0-9A-F]{{32}}")
+_WORD = re.compile(r"(?<!\w)[^\W\d]\w*")  # (?<!\w): not the "e5" inside 1e5
+
+
+def _scan(o, key=None, path="$"):
+    """Yield (path, value) for every string that is not provably anonymised."""
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from _scan(v, k, f"{path}.{k}")
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _scan(v, key, f"{path}[{i}]")
+    elif isinstance(o, str):
+        if (o == "" or re.fullmatch(PSEUDO, o) or _HASHED.fullmatch(o) or _ELEM.fullmatch(o)
+                or re.fullmatch(r"K\d+", o) or key in KEEP_KEYS):
+            return
+        if key in FORMULA_KEYS:
+            rest = _SAFE_TOKEN.sub(" ", o)
+            # a word directly followed by "(" is a function call; others must be known
+            bad = [m.group() for m in _WORD.finditer(rest)
+                   if m.group().lower() not in MSTR_FORMULA_WORDS
+                   and not re.match(r"\s*\(", rest[m.end():])]
+            if not bad:
+                return
+        yield path, o
+
+
+@pytest.mark.parametrize("path", sorted((FIX / "mstr").glob("*.json")), ids=lambda p: p.name)
+def test_anonymised_fixtures_have_only_pseudonyms(path):
+    leaks = list(_scan(json.loads(path.read_text(encoding="utf-8"))))
+    assert leaks == [], leaks[:10]
+
+
+def test_scan_detects_leaks():
+    assert list(_scan({"name": "Revenue"}))
+    assert list(_scan({"f": "Sum([s_0123456789]) + Margin"}))
+    assert not list(_scan({"f": "Sum<UseLookupForAttributes=False >([s_0123456789]){~+}"}))
+    assert not list(_scan(anonymize({"f": "Case((Margin < 0.5),1,0)", "n": "Österreich"}, "s")))
 
 
 def test_committed_fixtures_contain_no_secrets_or_hosts():

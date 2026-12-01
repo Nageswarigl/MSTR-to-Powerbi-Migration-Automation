@@ -8,8 +8,10 @@
   * element IDs ``h<value>;<attrId>`` keep their shape (value pseudonymised, ID hashed).
   * formula strings (keys ``f``, ``formula``, ``text``) keep their syntax: bracketed
     object names ``[...]``, quoted literals and bare object names (e.g. level names in
-    ``{Region+}``) are pseudonymised, embedded IDs hashed; function names (followed by
-    ``(`` or ``<``), parameters (followed by ``=``), keywords and numbers are kept.
+    ``{Region+}``, names compared with ``<``/``=``/``<>``, non-ASCII names, names after
+    ``.`` or ``@``) are pseudonymised, embedded IDs hashed; function names (followed by
+    ``(`` or by a ``<param=value>`` block), parameter names (``=`` inside that block),
+    keywords and numbers are kept.
   * values under known enum/structural keys (types, styles, CSS layout values such as
     ``top: "100px"``), short layout keys like ``K36`` and empty strings are kept.
   * every other string (display names, summaries, sampled values, SQL) is replaced by
@@ -31,8 +33,10 @@ _FORMULA_KEYS = {"f", "formula", "text"}
 _FORMULA_TOKEN_RE = re.compile(
     r"(?P<br>\[[^\]]*\])|(?P<sq>'[^']*')|(?P<dq>\"[^\"]*\")"
     r"|(?P<hex>(?<![0-9A-Za-z_])[0-9A-Fa-f]{32}(?![0-9A-Za-z_]))"
-    r"|(?P<ident>(?<![\w.])[A-Za-z_]\w*)"
+    r"|(?P<ident>(?<!\w)[^\W\d]\w*)"  # Unicode-aware; (?<!\w) skips the e5 in 1e5
 )
+# "<...>" right after a function name, containing at least one "name=" (no parens)
+_PARAM_BLOCK_RE = re.compile(r"(\s*)<([^<>()]*?\w+\s*=[^<>()]*)>")
 _FORMULA_KEYWORDS = frozenset({
     "and", "or", "not", "in", "between", "like", "is", "null", "true", "false",
     "notin", "notbetween", "notlike", "contains", "beginswith", "endswith",
@@ -73,24 +77,36 @@ class _Anon:
             return "h" + self.pseudo(m.group(1)) + ";" + self.hash_id(m.group(2))
         return None
 
-    def formula(self, s: str) -> str:
-        def rep(m: re.Match) -> str:
+    def formula(self, s: str, in_params: bool = False) -> str:
+        """Anonymise a formula. Kept verbatim: function names (identifier followed by
+        ``(`` or by a ``<name=value, ...>`` parameter block), parameter names (followed
+        by ``=`` inside such a block), keywords, numbers and operators."""
+        out: list[str] = []
+        pos = 0
+        while (m := _FORMULA_TOKEN_RE.search(s, pos)) is not None:
+            out.append(s[pos:m.start()])
+            pos = m.end()
             kind = m.lastgroup
             text = m.group(kind)
             if kind == "br":
-                return f"[{self.pseudo(text[1:-1])}]"
-            if kind == "sq":
-                return f"'{self.pseudo(text[1:-1])}'"
-            if kind == "dq":
-                return f'"{self.pseudo(text[1:-1])}"'
-            if kind == "hex":
-                return self.hash_id(text)
-            # bare identifier: keep functions, parameters and keywords
-            rest = s[m.end():].lstrip()
-            if rest[:1] in ("(", "<", "=") or text.lower() in _FORMULA_KEYWORDS:
-                return text
-            return self.pseudo(text)
-        return _FORMULA_TOKEN_RE.sub(rep, s)
+                out.append(f"[{self.pseudo(text[1:-1])}]")
+            elif kind == "sq":
+                out.append(f"'{self.pseudo(text[1:-1])}'")
+            elif kind == "dq":
+                out.append(f'"{self.pseudo(text[1:-1])}"')
+            elif kind == "hex":
+                out.append(self.hash_id(text))
+            elif (pb := _PARAM_BLOCK_RE.match(s, pos)) is not None:
+                # Function<param=value, ...>: keep the name, anonymise the block's values
+                out.append(text + pb.group(1) + "<" + self.formula(pb.group(2), True) + ">")
+                pos = pb.end()
+            elif (re.match(r"\s*\(", s[pos:]) or text.lower() in _FORMULA_KEYWORDS
+                  or (in_params and re.match(r"\s*=", s[pos:]))):
+                out.append(text)
+            else:
+                out.append(self.pseudo(text))
+        out.append(s[pos:])
+        return "".join(out)
 
     def string(self, key: str | None, s: str) -> str:
         if s == "":
