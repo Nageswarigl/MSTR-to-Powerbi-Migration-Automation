@@ -1,10 +1,15 @@
 """Domain models shared across the migrator (Pydantic v2).
 
-Binding reference format (used in ``VisualSpec.bindings`` values):
-  * column:  ``Table[Column]``  e.g. ``Orders[Amount]`` (must be declared in ``tables``)
-  * measure: ``[Measure]``      e.g. ``[Total Sales]``  (must be declared in ``measures``)
-Use ``col_ref(table, column)`` / ``measure_ref(name)`` to build them and
-``parse_ref(s)`` to split them. Placeholder visuals skip binding validation.
+Binding reference format (used in ``VisualSpec.bindings`` values), DAX-style quoting:
+  * column:  ``'Table'[Column]``  e.g. ``'Orders'[Amount]``
+  * measure: ``[Measure]``        e.g. ``[Total Sales]``
+Escaping: in table names a single quote ``'`` is doubled (``''``); in column and
+measure names a closing bracket ``]`` is doubled (``]]``). Everything else (spaces,
+``[``, other quotes, non-ASCII) is literal. Tables are always quoted, so the forms
+are unambiguous and ``parse_ref(col_ref(t, c)) == (t, c)``, ``parse_ref(measure_ref(m))
+== (None, m)`` for any names. Always build refs with ``col_ref`` / ``measure_ref``;
+validation compares against those strings (it never parses). Placeholder visuals
+skip binding validation.
 """
 from __future__ import annotations
 
@@ -162,26 +167,62 @@ class PageSpec(_Model):
     visuals: list[VisualSpec] = Field(default_factory=list)
 
 
-_COL_RE = re.compile(r"^(?P<t>[^\[\]]+)\[(?P<c>[^\[\]]+)\]$")
-_MEASURE_RE = re.compile(r"^\[(?P<m>[^\[\]]+)\]$")
+def _esc_br(s: str) -> str:
+    return s.replace("]", "]]")
 
 
 def col_ref(table: str, column: str) -> str:
-    return f"{table}[{column}]"
+    return f"'{table.replace(chr(39), chr(39) * 2)}'[{_esc_br(column)}]"
 
 
 def measure_ref(name: str) -> str:
-    return f"[{name}]"
+    return f"[{_esc_br(name)}]"
+
+
+def _read_bracket(s: str, i: int) -> tuple[str, int]:
+    """Read ``[...]`` starting at s[i]=='['; return (unescaped, index after ']')."""
+    out: list[str] = []
+    i += 1
+    while i < len(s):
+        ch = s[i]
+        if ch == "]":
+            if s[i + 1 : i + 2] == "]":
+                out.append("]")
+                i += 2
+                continue
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    raise ValueError(f"unterminated bracket in reference: {s!r}")
 
 
 def parse_ref(ref: str) -> tuple[str | None, str]:
-    """Return (table, column) for ``Table[Column]`` or (None, measure) for ``[Measure]``."""
-    m = _MEASURE_RE.match(ref)
-    if m:
-        return None, m.group("m")
-    m = _COL_RE.match(ref)
-    if m:
-        return m.group("t"), m.group("c")
+    """Inverse of col_ref/measure_ref: (table, column) or (None, measure)."""
+    if ref.startswith("["):
+        name, end = _read_bracket(ref, 0)
+        if end != len(ref):
+            raise ValueError(f"invalid binding reference: {ref!r}")
+        return None, name
+    if ref.startswith("'"):
+        i, out = 1, []
+        while i < len(ref):
+            if ref[i] == "'":
+                if ref[i + 1 : i + 2] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                break
+            out.append(ref[i])
+            i += 1
+        else:
+            raise ValueError(f"invalid binding reference: {ref!r}")
+        i += 1
+        if ref[i : i + 1] != "[":
+            raise ValueError(f"invalid binding reference: {ref!r}")
+        col, end = _read_bracket(ref, i)
+        if end != len(ref):
+            raise ValueError(f"invalid binding reference: {ref!r}")
+        return "".join(out), col
     raise ValueError(f"invalid binding reference: {ref!r}")
 
 
@@ -205,16 +246,15 @@ class ReportSpec(_Model):
             for t, c in ((r.from_table, r.from_column), (r.to_table, r.to_column)):
                 if c not in cols.get(t, set()):
                     raise ValueError(f"relationship references unknown column {t}[{c}]")
-        measures = {m.name for m in self.measures}
+        valid = {measure_ref(m.name) for m in self.measures}
+        valid |= {col_ref(t.name, c.name) for t in self.tables for c in t.columns}
         for p in self.pages:
             for v in p.visuals:
                 if v.placeholder:
                     continue
                 for role, refs in v.bindings.items():
                     for ref in refs:
-                        table, name = parse_ref(ref)
-                        ok = name in measures if table is None else name in cols.get(table, set())
-                        if not ok:
+                        if ref not in valid:
                             raise ValueError(
                                 f"visual {v.key!r} binding {role!r}: undeclared reference {ref!r}"
                             )
@@ -228,7 +268,7 @@ M = TypeVar("M", bound=BaseModel)
 def write_json(model: BaseModel, path: str | Path) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(model.model_dump_json(indent=2), encoding="utf-8")
+    p.write_text(model.model_dump_json(indent=2), encoding="utf-8", newline="\n")
 
 
 def read_json(cls: type[M], path: str | Path) -> M:
