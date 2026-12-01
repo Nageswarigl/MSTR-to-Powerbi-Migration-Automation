@@ -1,0 +1,7 @@
+*_creds.json
+.env
+runs/
+.venv/
+.superpowers/
+__pycache__/
+.DS_Store
