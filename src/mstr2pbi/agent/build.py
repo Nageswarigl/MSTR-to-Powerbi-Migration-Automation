@@ -1,11 +1,14 @@
 """Assemble the Deep Agents migration agent (deepagents 0.7.x ``create_deep_agent``).
 
-Filesystem: a ``CompositeBackend`` whose default is a ``FilesystemBackend`` rooted at the
-run directory in ``virtual_mode`` (``..``/``~``/absolute escapes are refused, so the agent
-sees only ``runs/<dossier>/`` as ``/``), plus a read-only route ``/skills/`` onto the
-packaged skills folder. ``FilesystemPermission`` rules deny writing the canonical
-artifacts (written by tools), the compiled ``/pbip`` folder, ``/sources`` and the skills,
-and deny reading anything that looks like a credentials file.
+Filesystem: a ``CompositeBackend`` whose default is a ``GuardedFilesystemBackend`` rooted
+at the run directory in ``virtual_mode`` (``..``/``~``/absolute escapes are refused, so the
+agent sees only ``runs/<dossier>/`` as ``/``), plus a read-only route ``/skills/`` onto the
+packaged skills folder. The guard (``fsguard``) is the authoritative policy: it
+normalises every path (resolve, NFC, casefold) and denies writing the code-owned
+artifacts, ``/pbip``, ``/sources``, ``/skills`` and ``/validation*``, and denies reading
+credential-like files and the compiler's private build folders. The
+``FilesystemPermission`` rules below are only a first, case-sensitive layer that gives
+clearer messages for the exact spellings.
 
 Interactive mode (``interactive=True``): the tools ``ask_user`` and ``confirm_mapping``
 are registered and gated with Deep Agents/LangChain human-in-the-loop (``interrupt_on``);
@@ -27,16 +30,17 @@ from typing import Any
 
 from deepagents import FilesystemPermission, create_deep_agent
 from deepagents.backends.composite import CompositeBackend
-from deepagents.backends.filesystem import FilesystemBackend
 from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from mstr2pbi.agent.fsguard import GuardedFilesystemBackend, ReadOnlyFilesystemBackend
 from mstr2pbi.agent.subagents import SUBAGENTS
 from mstr2pbi.agent.tools import (
-    ALL_TOOL_NAMES, DOSSIER_FILE, INTERACTIVE_TOOLS, MAPPING_FILE, NOTES_FILE, PBIP_DIR,
+    ALL_TOOL_NAMES, DOSSIER_FILE, INTERACTIVE_TOOLS, MAPPING_FILE, MAX_COMPILE_ATTEMPTS,
+    NOTES_FILE, PBIP_DIR,
     SCHEMAS_FILE, SOURCES_DIR, SPEC_FILE, VALIDATION_JSON, VALIDATION_TXT, RunContext,
-    build_tools,
+    build_tools, subagent_compile_tool,
 )
 from mstr2pbi.config import Settings
 
@@ -101,34 +105,39 @@ Workflow (delegate with the task tool; give each subagent the dossier ID and the
 2. schema-mapper    -> /{SCHEMAS_FILE}, /{MAPPING_FILE}
 3. metric-translator -> /measures.draft.json
 4. report-designer  -> /04_spec.draft.json, then compile_pbip_from_spec
-5. reviewer         -> validate_pbip_tool + coverage check; send its fixes back to the
-                       right subagent (at most 2 review rounds).
-6. Finally call compile_pbip_from_spec('/04_spec.draft.json') and
-   validate_pbip_tool('/{PBIP_DIR}') yourself. If errors remain, fix the draft and retry;
-   compile attempts are limited (the tool tells you). Leftover problems are flagged, not
-   hidden.
-7. Write /{NOTES_FILE} following the report-template skill (summary, data gathered,
+5. Write /{NOTES_FILE} following the report-template skill (summary, data gathered,
    assumptions, mapping decisions with confidence, DAX translations, flagged and unmapped
-   items, report notes from the compiler, manual verification hints).
+   items, report notes from the compiler, manual verification hints). The reviewer
+   checks it, so it must exist before step 6.
+6. reviewer         -> validate_pbip_tool + coverage + notes check; send its fixes back
+                       to the right subagent (at most 2 review rounds).
+7. Finally call compile_pbip_from_spec('/04_spec.draft.json') and
+   validate_pbip_tool('/{PBIP_DIR}') yourself. The tool keeps one compile attempt in
+   reserve for you (subagents can use at most {MAX_COMPILE_ATTEMPTS - 1} of the
+   {MAX_COMPILE_ATTEMPTS} per run). Leftover problems are flagged, not hidden.
+8. Update /{NOTES_FILE} with the final compile/validation result and any late changes.
 Keep your own messages short; large content lives in files.
 """
 
 
 def build_backend(run_dir: Path) -> CompositeBackend:
-    """Run-dir rooted filesystem plus the packaged skills mounted read-only at /skills/."""
+    """Run-dir rooted, policy-enforcing filesystem plus the packaged skills mounted
+    read-only at /skills/ (see ``fsguard`` for the policy)."""
     return CompositeBackend(
-        default=FilesystemBackend(root_dir=Path(run_dir), virtual_mode=True),
-        routes={SKILLS_ROUTE: FilesystemBackend(root_dir=SKILLS_DIR, virtual_mode=True)},
+        default=GuardedFilesystemBackend(root_dir=Path(run_dir)),
+        routes={SKILLS_ROUTE: ReadOnlyFilesystemBackend(root_dir=SKILLS_DIR)},
     )
 
 
-def _subagent_specs(tools_by_name: dict[str, Any]) -> list[dict]:
+def _subagent_specs(tools_by_name: dict[str, Any], subagent_compile: Any = None) -> list[dict]:
     specs = []
     for sub in SUBAGENTS:
         unknown = [n for n in sub["tools"] if n not in ALL_TOOL_NAMES]
         if unknown:
             raise ValueError(f"subagent {sub['name']!r} lists unknown tools {unknown}")
         tools = [tools_by_name[n] for n in sub["tools"] if n in tools_by_name]
+        if subagent_compile is not None:
+            tools = [subagent_compile if t.name == subagent_compile.name else t for t in tools]
         specs.append({**sub, "tools": tools, "skills": [SKILLS_ROUTE]})
     return specs
 
@@ -151,7 +160,7 @@ def build_agent(settings: Settings, ctx: RunContext, interactive: bool, *,
         model=model,
         tools=tools,
         system_prompt=SYSTEM_PROMPT,
-        subagents=_subagent_specs(by_name),
+        subagents=_subagent_specs(by_name, subagent_compile_tool(ctx)),
         skills=[SKILLS_ROUTE],
         backend=build_backend(ctx.run_dir),
         permissions=PERMISSIONS,

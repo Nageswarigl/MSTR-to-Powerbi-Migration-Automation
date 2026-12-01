@@ -51,7 +51,9 @@ are rejected (`extra=forbid`), except `note` on measures (moved to flags) and `i
    table. `measure.table` must be a declared table.
 5. Relationship endpoints must be declared columns. Default `many_to_one` (fact ->
    dimension); `one_to_one` and `many_to_many` are allowed. Flat datamarts: none.
-6. Bindings: objects only -- `{"table","column"}` or `{"measure"}`. The tool builds the
+6. Bindings: objects only -- `{"table": <TableSpec.name>, "column": <ColumnSpec.name>}`
+   or `{"measure": <MeasureSpec.name>}`; `column` is the model column `name`, NOT
+   `source_column`, and DAX column refs use `name` too. The tool builds the
    canonical refs (`'Table'[Column]`, `[Measure]`) with the same escaping the compiler
    uses; a ref to anything undeclared is an error. Placeholder visuals skip binding checks
    (give them no bindings).

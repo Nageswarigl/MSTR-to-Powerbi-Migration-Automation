@@ -76,6 +76,6 @@ raw numeric columns.
 
 ## Step 3: layout
 
-Copy `position` (x, y, width, height in px) from the dossier visual; missing -> place in
-a 2-column grid of 600x350 boxes. Pages keep the dossier page key and name, in order.
+Copy `position` (x, y, width, height in px) from the dossier visual; missing position -> 2-column grid: visual i (0-based, page order) at x = (i % 2) * 610, y = (i // 2) * 360, width 600, height 350.
+Pages keep the dossier page key and name, in order.
 Dossier with no pages -> spec with no pages (the compiler adds a blank page and a note).

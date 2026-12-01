@@ -454,10 +454,50 @@ def test_compile_missing_or_bad_json(tmp_path):
 
 
 def test_compile_attempts_are_bounded(tmp_path):
+    from mstr2pbi.agent.tools import MAX_COMPILE_ATTEMPTS, subagent_compile_tool
     ctx = make_ctx(tmp_path)
-    tools = tools_by_name(ctx)
-    outs = [tools["compile_pbip_from_spec"].invoke({"spec_path": "/nope.json"}) for _ in range(8)]
-    assert "attempt limit" in outs[-1]
+    write(ctx.run_dir / "04_spec.draft.json", draft_spec())
+    main = tools_by_name(ctx)["compile_pbip_from_spec"]
+    sub = subagent_compile_tool(ctx)
+    assert sub.name == main.name
+    # errors before the compiler (missing file, bad JSON, invalid spec) use no attempt
+    for _ in range(10):
+        assert main.invoke({"spec_path": "/nope.json"}).startswith("ERROR")
+    assert ctx.compile_attempts == 0
+    # subagents can use all but one attempt
+    for i in range(MAX_COMPILE_ATTEMPTS - 1):
+        assert "0 error(s)" in sub.invoke({"spec_path": "/04_spec.draft.json"}), i
+    refused = sub.invoke({"spec_path": "/04_spec.draft.json"})
+    assert refused.startswith("ERROR") and "attempt limit" in refused
+    # the orchestrator keeps its reserved final attempt
+    assert "0 error(s)" in main.invoke({"spec_path": "/04_spec.draft.json"})
+    assert "attempt limit" in main.invoke({"spec_path": "/04_spec.draft.json"})
+    assert ctx.compile_attempts == MAX_COMPILE_ATTEMPTS
+
+
+def test_failed_compile_leaves_previous_state_untouched(tmp_path):
+    ctx = make_ctx(tmp_path)
+    write(ctx.run_dir / "04_spec.draft.json", draft_spec())
+    tool = tools_by_name(ctx)["compile_pbip_from_spec"]
+    assert "0 error(s)" in tool.invoke({"spec_path": "/04_spec.draft.json"})
+
+    def snapshot():
+        return {p.relative_to(ctx.run_dir).as_posix(): p.read_bytes()
+                for p in ctx.run_dir.rglob("*") if p.is_file()
+                and p.relative_to(ctx.run_dir).parts[0] in ("pbip", "04_spec.json",
+                                                            "validation.json", "validation.txt")}
+
+    before = snapshot()
+    assert any(k.startswith("pbip/") for k in before) and "04_spec.json" in before
+    # measure name clashes with a column of its table: the compiler (not pydantic) rejects it
+    bad = draft_spec({"category": [{"table": TRICKY_TABLE, "column": "Région"}],
+                      "values": [{"measure": "Région"}]})
+    bad["measures"][0]["name"] = "Région"
+    write(ctx.run_dir / "04_spec.draft.json", bad)
+    out = tool.invoke({"spec_path": "/04_spec.draft.json"})
+    assert out.startswith("ERROR") and "compiler rejected" in out, out
+    assert snapshot() == before
+    assert not [p for p in ctx.run_dir.iterdir() if p.name.startswith(".mstr2pbi-build")]
 
 
 def test_finalize_mapping_applies_overrides_and_rejects_unknown_columns(tmp_path):
@@ -731,8 +771,108 @@ def test_subagent_runs_tools_and_can_ask_user_interactively(tmp_path):
         AIMessage(content="orchestrator done"),
     ])
     agent = build_agent(ctx.settings, ctx, interactive=True, model=model)
-    state = run_agent(agent, "migrate", thread_id="sub",
-                      on_interrupt=lambda req: [{"type": "respond", "message": "yes"}])
+    asked = []
+
+    def handler(req):
+        asked.append([a["name"] for a in req["action_requests"]])
+        return [{"type": "respond", "message": "yes"}]
+
+    state = run_agent(agent, "migrate", thread_id="sub", on_interrupt=handler)
+    assert asked == [["ask_user"]]
     assert (ctx.run_dir / "03_mapping.json").is_file()
     assert any(m.content == "mapping written" for m in tool_messages(state))
     assert state["messages"][-1].content == "orchestrator done"
+
+
+# ---------------------------------------------------------------- fix round 1: path policy
+KELVIN = "\u212a"  # KELVIN SIGN: NFC-normalises to "K"
+WRITE_VARIANTS = [
+    "/01_DOSSIER.json", "/02_Schemas.JSON", "/03_MAPPING.json", "/04_Spec.json",
+    "/report.md", "/Report.MD", "/Validation.json", "/VALIDATION.txt", "/validation",
+    "/validation_extra.json", "/PBIP/x.tmdl", "/Pbip", "/pbip", "/Sources/a.json",
+    "/sources", "/SKILLS/x/SKILL.md", "/Skills", f"/S{KELVIN}ILLS/x.md",
+    "/./04_spec.json", "//04_spec.json", "/.//PBIP/./x", "04_SPEC.json",
+]
+READ_VARIANTS = [
+    "/MSTR_CREDS.json", "/mysql_Creds.JSON", "/sub/.ENV", "/x.PEM", "/id.Key",
+    f"/x.{KELVIN}EY", "/My_Secret.txt", "/PASSWORD", "/./mstr_creds.json",
+    "//mstr_creds.json", "/.mstr2pbi-build-abc/pbip/x.pbip", "/.MSTR2PBI-BUILD-x/y",
+]
+
+
+@pytest.mark.parametrize("path", WRITE_VARIANTS)
+def test_backend_denies_writes_to_code_owned_paths_in_any_spelling(tmp_path, path):
+    ctx = make_ctx(tmp_path)
+    for name in ("01_dossier.json", "02_schemas.json", "03_mapping.json", "04_spec.json",
+                 "validation.json", "validation.txt"):
+        (ctx.run_dir / name).write_text("ORIG", encoding="utf-8")
+    (ctx.run_dir / "pbip").mkdir()
+    (ctx.run_dir / "pbip" / "x.tmdl").write_text("ORIG", encoding="utf-8")
+    before = {p: p.read_bytes() for p in ctx.run_dir.rglob("*") if p.is_file()}
+    backend = build_backend(ctx.run_dir)
+    assert backend.write(path, "HACK").error
+    assert backend.edit(path, "ORIG", "HACK").error
+    assert backend.upload_files([(path, b"HACK")])[0].error
+    after = {p: p.read_bytes() for p in ctx.run_dir.rglob("*") if p.is_file()}
+    assert after == before
+
+
+@pytest.mark.parametrize("path", READ_VARIANTS)
+def test_backend_denies_reading_credential_like_paths_in_any_spelling(tmp_path, path):
+    ctx = make_ctx(tmp_path)
+    for name in ("mstr_creds.json", "sub/.env", "x.pem", "id.key", "x.key", "my_secret.txt",
+                 "password", ".mstr2pbi-build-abc/pbip/x.pbip"):
+        p = ctx.run_dir / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(SECRETS["mysql"], encoding="utf-8")
+    backend = build_backend(ctx.run_dir)
+    res = backend.read(path)
+    assert res.error and not res.file_data
+    dl = backend.download_files([path])[0]
+    assert dl.content is None and dl.error
+    assert backend.write(path, "x").error
+
+
+def test_backend_hides_credentials_from_listing_and_grep(tmp_path):
+    ctx = make_ctx(tmp_path)
+    (ctx.run_dir / "MSTR_CREDS.json").write_text("needle " + SECRETS["mysql"], encoding="utf-8")
+    (ctx.run_dir / "notes.md").write_text("needle here", encoding="utf-8")
+    backend = build_backend(ctx.run_dir)
+    names = {e["path"] for e in backend.ls("/").entries}
+    assert "/notes.md" in names and not any("creds" in n.lower() for n in names)
+    assert all("creds" not in m["path"].lower() for m in backend.glob("**/*").matches)
+    grep = backend.grep("needle", "/")
+    assert [m["path"] for m in grep.matches] == ["/notes.md"]
+    assert backend.grep("needle", "/MSTR_CREDS.json").error
+
+
+def test_agent_tools_respect_case_variants(tmp_path):
+    ctx = make_ctx(tmp_path)
+    (ctx.run_dir / "01_dossier.json").write_text("ORIG", encoding="utf-8")
+    (ctx.run_dir / "MSTR_CREDS.json").write_text(SECRETS["mstr"], encoding="utf-8")
+    model = ScriptedChatModel(script=[
+        call("write_file", 1, file_path="/01_DOSSIER.json", content="HACK"),
+        call("edit_file", 2, file_path="/01_Dossier.json", old_string="ORIG", new_string="X"),
+        call("read_file", 3, file_path="/mstr_creds.JSON"),
+        call("grep", 4, pattern="S3NTINEL", path="/"),
+        AIMessage(content="done"),
+    ])
+    state = run_agent(build_agent(ctx.settings, ctx, False, model=model), "go", thread_id="cv")
+    assert (ctx.run_dir / "01_dossier.json").read_text(encoding="utf-8") == "ORIG"
+    for m in tool_messages(state):
+        assert "S3NTINEL" not in m.content
+
+
+def test_prompts_fix_round_1():
+    from mstr2pbi.agent.build import SYSTEM_PROMPT
+    from mstr2pbi.agent.subagents import (
+        DEFAULT_LAYOUT, REPORT_DESIGNER_PROMPT, SCHEMA_MAPPER_PROMPT,
+    )
+    assert SYSTEM_PROMPT.index("report_notes.md following") < SYSTEM_PROMPT.index("6. reviewer")
+    assert SYSTEM_PROMPT.index("6. reviewer") < SYSTEM_PROMPT.index("Finally call compile")
+    after = SCHEMA_MAPPER_PROMPT[SCHEMA_MAPPER_PROMPT.index("confirm_mapping to save"):]
+    assert "finalize_mapping again" in after
+    assert DEFAULT_LAYOUT in REPORT_DESIGNER_PROMPT
+    viz = (SKILLS_DIR / "mstr-viz-to-powerbi" / "SKILL.md").read_text(encoding="utf-8")
+    assert DEFAULT_LAYOUT in " ".join(viz.split())
+    assert "ColumnSpec.name" in REPORT_DESIGNER_PROMPT and "NOT source_column" in REPORT_DESIGNER_PROMPT

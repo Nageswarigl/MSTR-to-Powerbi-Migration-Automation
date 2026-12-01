@@ -30,7 +30,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import os
 import shutil
+import tempfile
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from typing import Any
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from mstr2pbi.agent.fsguard import BUILD_PREFIX
 from mstr2pbi.compile.pbip import compile_pbip
 from mstr2pbi.compile.pbir import report_notes
 from mstr2pbi.config import Settings
@@ -66,6 +69,13 @@ VALIDATION_JSON = "validation.json"
 VALIDATION_TXT = "validation.txt"
 
 INTERACTIVE_TOOLS = ("ask_user", "confirm_mapping")
+COMPILE_DOC = (
+    'Validate the spec draft (bindings as {"table","column"} / {"measure"} objects; '
+    'optional "include": [paths] of parts with tables/relationships/measures/pages/flags '
+    'lists), check every table/column exists in MySQL, write the canonical /04_spec.json, '
+    'compile the PBIP into /pbip/ and validate it. Returns a short error list or the '
+    'validation summary. A failed compile changes nothing on disk. Limited attempts per '
+    'run (only attempts that reach the compiler count).')
 _SPEC_LIST_KEYS = ("tables", "relationships", "measures", "pages", "flags")
 
 
@@ -337,19 +347,79 @@ def load_spec_draft(ctx: RunContext, vpath: str) -> ReportSpec:
 
 
 # ---------------------------------------------------------------- validation helper
-def _validate_and_record(ctx: RunContext, pbip: Path) -> tuple[str, int]:
-    issues = validate_pbip(pbip)
+def _validation_outputs(ctx: RunContext, issues: list, pbip_vpath: str) -> tuple[str, str, str]:
+    """(validation.json text, validation.txt text, short summary for the agent)."""
     errors = sum(1 for i in issues if i.severity == "error")
     text = format_issues(issues)
-    _write_text(ctx, VALIDATION_JSON, _dumps({
-        "pbip": _vpath(ctx, pbip), "errors": errors, "warnings": len(issues) - errors,
-        "issues": [i.to_dict() for i in issues]}))
-    _write_text(ctx, VALIDATION_TXT, text)
+    as_json = _dumps({"pbip": pbip_vpath, "errors": errors, "warnings": len(issues) - errors,
+                      "issues": [i.to_dict() for i in issues]})
     lines = text.splitlines()
     shown = [ln for ln in lines[:-1] if ln.startswith("ERROR")][:15] + \
         [ln for ln in lines[:-1] if ln.startswith("WARNING")][:5]
-    summary = "\n".join(shown + [lines[-1]])
-    return f"{summary}\n(full list: /{VALIDATION_TXT})", errors
+    summary = "\n".join(shown + [lines[-1]]) + f"\n(full list: /{VALIDATION_TXT})"
+    return as_json, text, summary
+
+
+def _validate_and_record(ctx: RunContext, pbip: Path) -> str:
+    as_json, text, summary = _validation_outputs(ctx, validate_pbip(pbip), _vpath(ctx, pbip))
+    _write_text(ctx, VALIDATION_JSON, as_json)
+    _write_text(ctx, VALIDATION_TXT, text)
+    return summary
+
+
+def compile_spec(ctx: RunContext, spec_path: str, limit: int = MAX_COMPILE_ATTEMPTS) -> str:
+    """Draft -> validated spec -> PBIP, committed only when the compiler succeeds.
+
+    The PBIP is compiled and validated in a private build folder inside the run dir
+    (hidden from the agent). Only then are ``/pbip``, ``/04_spec.json`` and
+    ``/validation.*`` replaced together, so a rejected spec leaves the previous
+    consistent state untouched. Only attempts that reach the compiler count against the
+    per-run budget; ``limit`` lets subagents stop short of it (one attempt is kept in
+    reserve for the orchestrator)."""
+    if ctx.compile_attempts >= limit:
+        who = "your" if limit >= MAX_COMPILE_ATTEMPTS else "the subagent"
+        raise ToolError(f"compile attempt limit reached ({ctx.compile_attempts} of {limit} for "
+                        f"{who} budget); stop retrying, flag the remaining problems in "
+                        "report_notes.md and return")
+    spec = load_spec_draft(ctx, spec_path)
+    pairs = [(t.name, c.source_column) for t in spec.tables for c in t.columns]
+    warn = ""
+    try:
+        problems = check_mysql_targets(ctx, pairs)
+    except Exception as exc:  # noqa: BLE001
+        problems, warn = [], f"WARNING: columns not verified against MySQL ({type(exc).__name__})."
+    if problems:
+        raise ToolError("spec references MySQL objects that do not exist (never rename a "
+                        "table or invent a column; use a placeholder visual and a flag): "
+                        + "; ".join(problems[:15]))
+    ctx.compile_attempts += 1
+    build = Path(tempfile.mkdtemp(dir=ctx.run_dir, prefix=BUILD_PREFIX + "-"))
+    try:
+        try:
+            built = compile_pbip(spec, build / PBIP_DIR)
+        except ValueError as exc:
+            raise ToolError(f"compiler rejected the spec: {_short(str(exc), 400)}") from None
+        final_dir = ctx.run_dir / PBIP_DIR
+        final_pbip = final_dir / built.name
+        as_json, text, summary = _validation_outputs(ctx, validate_pbip(built),
+                                                     _vpath(ctx, final_pbip))
+        # commit: swap the folder in, then write the spec and validation results
+        if final_dir.exists():
+            os.replace(final_dir, build / "previous")
+        os.replace(build / PBIP_DIR, final_dir)
+        _write_text(ctx, SPEC_FILE, spec.model_dump_json(indent=2))
+        _write_text(ctx, VALIDATION_JSON, as_json)
+        _write_text(ctx, VALIDATION_TXT, text)
+    finally:
+        shutil.rmtree(build, ignore_errors=True)
+    parts = [f"Compiled {_vpath(ctx, final_pbip)} from /{SPEC_FILE} (compile "
+             f"{ctx.compile_attempts} of {MAX_COMPILE_ATTEMPTS} per run).", summary]
+    notes = report_notes(spec)
+    if notes:
+        parts.append("Report notes: " + " ".join(notes))
+    if warn:
+        parts.append(warn)
+    return "\n".join(parts)
 
 
 def _find_pbip(ctx: RunContext, vpath: str) -> Path:
@@ -575,50 +645,14 @@ def build_tools(ctx: RunContext, interactive: bool = False) -> list[BaseTool]:  
 
     # ------------------------------------------------------------ compile & validate
     def compile_pbip_from_spec(spec_path: str = "/" + SPEC_DRAFT) -> str:
-        """Validate the spec draft (bindings as {"table","column"} / {"measure"} objects;
-        optional "include": [paths] of parts with tables/relationships/measures/pages/flags
-        lists), check every table/column exists in MySQL, write the canonical /04_spec.json,
-        compile the PBIP into /pbip/ and validate it. Returns a short error list or the
-        validation summary. Limited attempts per run."""
-        ctx.compile_attempts += 1
-        if ctx.compile_attempts > MAX_COMPILE_ATTEMPTS:
-            raise ToolError(f"compile attempt limit reached ({MAX_COMPILE_ATTEMPTS}); stop "
-                            "retrying, flag the remaining problems in report_notes.md and finish")
-        spec = load_spec_draft(ctx, spec_path)
-        pairs = [(t.name, c.source_column) for t in spec.tables for c in t.columns]
-        warn = ""
-        try:
-            problems = check_mysql_targets(ctx, pairs)
-        except Exception as exc:  # noqa: BLE001
-            problems, warn = [], f"WARNING: columns not verified against MySQL ({type(exc).__name__})."
-        if problems:
-            raise ToolError("spec references MySQL objects that do not exist (never rename a "
-                            "table or invent a column; use a placeholder visual and a flag): "
-                            + "; ".join(problems[:15]))
-        _write_text(ctx, SPEC_FILE, spec.model_dump_json(indent=2))
-        out_dir = ctx.run_dir / PBIP_DIR
-        if out_dir.exists():
-            shutil.rmtree(out_dir)
-        try:
-            pbip = compile_pbip(spec, out_dir)
-        except ValueError as exc:
-            raise ToolError(f"compiler rejected the spec: {_short(str(exc), 400)}") from None
-        summary, _errors = _validate_and_record(ctx, pbip)
-        notes = report_notes(spec)
-        parts = [f"Compiled {_vpath(ctx, pbip)} from /{SPEC_FILE} (attempt "
-                 f"{ctx.compile_attempts}/{MAX_COMPILE_ATTEMPTS}).", summary]
-        if notes:
-            parts.append("Report notes: " + " ".join(notes))
-        if warn:
-            parts.append(warn)
-        return "\n".join(parts)
+        return compile_spec(ctx, spec_path, MAX_COMPILE_ATTEMPTS)
+
+    compile_pbip_from_spec.__doc__ = COMPILE_DOC
 
     def validate_pbip_tool(path: str = "/" + PBIP_DIR) -> str:
         """Validate the compiled PBIP (JSON schemas, TMDL structure, every visual binding
         resolves to a model column/measure). path: the /pbip folder or a .pbip file."""
-        pbip = _find_pbip(ctx, path)
-        summary, _ = _validate_and_record(ctx, pbip)
-        return summary
+        return _validate_and_record(ctx, _find_pbip(ctx, path))
 
     # ------------------------------------------------------------ interactive
     def ask_user(question: str) -> str:
@@ -650,6 +684,17 @@ def build_tools(ctx: RunContext, interactive: bool = False) -> list[BaseTool]:  
     if interactive:
         fns += [ask_user, confirm_mapping]
     return [_make(ctx, fn, fn.__name__) for fn in fns]
+
+
+def subagent_compile_tool(ctx: RunContext) -> BaseTool:
+    """``compile_pbip_from_spec`` for subagents: same name and arguments, but it stops one
+    attempt short of the per-run budget so the orchestrator's final compile can run."""
+
+    def compile_pbip_from_spec(spec_path: str = "/" + SPEC_DRAFT) -> str:
+        return compile_spec(ctx, spec_path, MAX_COMPILE_ATTEMPTS - 1)
+
+    compile_pbip_from_spec.__doc__ = COMPILE_DOC
+    return _make(ctx, compile_pbip_from_spec, "compile_pbip_from_spec")
 
 
 _IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)'

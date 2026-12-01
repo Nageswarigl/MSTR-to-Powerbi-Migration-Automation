@@ -10,6 +10,10 @@ available to every subagent and are not listed here.
 """
 from __future__ import annotations
 
+# One layout rule, quoted verbatim in the report-designer prompt and the viz skill.
+DEFAULT_LAYOUT = ('missing position -> 2-column grid: visual i (0-based, page order) at x = (i '
+                  '% 2) * 610, y = (i // 2) * 360, width 600, height 350')
+
 _COMMON = """
 Shared rules (all subagents):
 - The LLM decides meaning; deterministic tools do every API call and write every
@@ -79,7 +83,9 @@ Steps:
 
 Interactive runs: for each low-confidence mapping you may call ask_user with a precise
 question (show the candidates and evidence), then confirm_mapping to save the confirmed
-answer as an override. Never invent a column; unmapped is acceptable when flagged.
+answer as an override. After the last confirm_mapping, call finalize_mapping again so
+/03_mapping.json picks up the saved overrides. Never invent a column; unmapped is
+acceptable when flagged.
 """ + _COMMON
 
 METRIC_TRANSLATOR_PROMPT = """You are the metric-translator of an MSTR -> Power BI migration.
@@ -123,11 +129,12 @@ Steps:
    Relationships only where keys really join (many_to_one from fact to dimension).
 4. Pages and visuals: one page per dossier page (same key and name), one visual per MSTR
    visual with key, kind (from the skill's table), title, position {x,y,width,height}
-   copied from the dossier (default 0,0,400,300 when missing) and bindings
+   copied from the dossier (""" + DEFAULT_LAYOUT + """) and bindings
    role -> list of refs. WRITE EVERY REF AS AN OBJECT, never as a hand-escaped string:
-     {"table": "<MySQL table>", "column": "<column name>"}   for a column
-     {"measure": "<measure name>"}                          for a measure
-   The tool converts them to canonical refs. Unsupported or unmappable visuals (text,
+     {"table": "<TableSpec.name>", "column": "<ColumnSpec.name>"}   for a column
+     {"measure": "<MeasureSpec.name>"}                              for a measure
+   "column" is the model column name (ColumnSpec.name), NOT source_column; keep them
+   equal unless you have a reason. The tool converts the objects to canonical refs. Unsupported or unmappable visuals (text,
    shapes, images, rich text, custom visuals, anything with an unmapped field): set
    "placeholder": true and keep the title; add a flag. Text/field visuals have no body
    text field: they become placeholders. Filters/selectors become slicer visuals bound
