@@ -39,6 +39,8 @@ class MysqlSettings(BaseModel):
     database: str
     user: str
     password: SecretStr
+    # seconds; keep short so an unreachable server (network/VPN/IP allow-list) fails fast
+    connect_timeout: int = 10
 
 
 class LlmSettings(BaseModel):
